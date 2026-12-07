@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const { PaperTodoSyncEngine, randomId } = window.PaperTodoSync;
+  const { PaperTodoSyncEngine, parsePairingCode, randomId } = window.PaperTodoSync;
   const APP_VERSION = (window.PaperTodoNative && typeof window.PaperTodoNative.getAppVersion === 'function')
     ? String(window.PaperTodoNative.getAppVersion())
     : '1.0.0';
@@ -19,6 +19,18 @@
   let editorSaveTimer = null;
   let latestReleaseInfo = null;
   let toastTimer = null;
+
+  // QR Scanner state
+  let qrStream = null;
+  let qrScanTimer = null;
+  let qrScanCanvas = null;
+  let qrScanCtx = null;
+  let qrTorchOn = false;
+  let qrTickCount = 0;
+  let qrLastInvalidToastAt = 0;
+  let qrPickingFile = false;
+  let qrScannerShouldResume = false;
+  let qrHandlingHit = false;
 
   const sync = new PaperTodoSyncEngine({
     onStatus: (status, detail) => updateSyncStatusUi(status, detail),
@@ -246,6 +258,8 @@
     lbl.textContent = text;
     if (sBadge) sBadge.textContent = detail ? `${text} · ${detail}` : text;
     if (banner) banner.hidden = sync.hasPairing();
+    const showQrBtn = $('btn-pair-show-qr');
+    if (showQrBtn) showQrBtn.hidden = !sync.hasPairing();
   }
 
   function renderDesk() {
@@ -655,17 +669,359 @@
     $('tag-modal').hidden = false;
   }
 
+  function buildCurrentPairingUri() {
+    if (!sync.hasPairing()) return '';
+    return `papertodo-sync://v1?r=${encodeURIComponent(sync.config.roomId)}&k=${encodeURIComponent(sync.config.secretKey)}&b=${encodeURIComponent(sync.config.brokerUrl)}`;
+  }
+
   // Settings Modal
   function openSettingsModal() {
     $('input-device-name').value = sync.config.deviceName || '';
-    $('input-pair-code').value = sync.hasPairing()
-      ? `papertodo-sync://v1?r=${encodeURIComponent(sync.config.roomId)}&k=${encodeURIComponent(sync.config.secretKey)}&b=${encodeURIComponent(sync.config.brokerUrl)}`
-      : '';
+    $('input-pair-code').value = buildCurrentPairingUri();
     $('input-github-repo').value = sync.config.githubRepo || 'Curelove/PaperTodo';
     $('app-version-badge').textContent = `v${APP_VERSION}`;
     $('sync-log-box').textContent = sync.logs.slice(0, 8).join('\n');
     updateSyncStatusUi(sync.status, '');
     $('settings-modal').hidden = false;
+  }
+
+  // Offline QR Code Scanner (Camera + Album Image Decoding via jsQR — zero GMS dependency)
+  function setQrScannerState(opts) {
+    const card = $('qr-state-card');
+    const beam = $('qr-scan-beam');
+    const reticleWrap = $('qr-reticle') ? $('qr-reticle').parentElement : null;
+    if (!opts || opts.live) {
+      card.hidden = true;
+      beam.hidden = false;
+      if (reticleWrap) reticleWrap.classList.remove('is-dimmed');
+      return;
+    }
+    beam.hidden = true;
+    card.hidden = false;
+    if (reticleWrap) reticleWrap.classList.add('is-dimmed');
+    $('qr-state-title').textContent = opts.title || '';
+    $('qr-state-desc').textContent = opts.desc || '';
+    $('qr-state-actions').hidden = !opts.showActions;
+    const settingsBtn = $('btn-qr-state-settings');
+    if (settingsBtn) {
+      settingsBtn.hidden = !(opts.showSettingsBtn && window.PaperTodoNative && typeof window.PaperTodoNative.openAppSettings === 'function');
+    }
+  }
+
+  function stopCameraStreamOnly() {
+    if (qrScanTimer) {
+      clearInterval(qrScanTimer);
+      qrScanTimer = null;
+    }
+    if (qrStream) {
+      try {
+        qrStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+      } catch (_) {}
+      qrStream = null;
+    }
+    const video = $('qr-video');
+    if (video) {
+      try { video.pause(); } catch (_) {}
+      video.srcObject = null;
+    }
+    qrTorchOn = false;
+    const torchBtn = $('btn-qr-torch');
+    if (torchBtn) {
+      torchBtn.classList.remove('active');
+      torchBtn.hidden = true;
+    }
+  }
+
+  function closeQrScanner() {
+    qrScannerShouldResume = false;
+    qrHandlingHit = false;
+    stopCameraStreamOnly();
+    $('qr-scanner-modal').hidden = true;
+  }
+
+  async function openQrScanner() {
+    $('qr-scanner-modal').hidden = false;
+    qrHandlingHit = false;
+    qrScannerShouldResume = true;
+    await startQrCameraStream();
+  }
+
+  async function startQrCameraStream() {
+    stopCameraStreamOnly();
+    if ($('qr-scanner-modal').hidden) return;
+
+    if (typeof window.jsQR !== 'function') {
+      setQrScannerState({
+        title: '扫码引擎未就绪',
+        desc: '离线二维码识别模块加载失败，请改为粘贴配对码。',
+        showActions: true,
+        showSettingsBtn: false
+      });
+      return;
+    }
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      setQrScannerState({
+        title: '当前环境不支持实时调用相机',
+        desc: '你可以直接从相册选择电脑二维码截图识别，或返回粘贴配对码。',
+        showActions: true,
+        showSettingsBtn: false
+      });
+      return;
+    }
+
+    setQrScannerState({
+      title: '正在开启相机…',
+      desc: '首次扫码请在系统弹窗中允许 PaperTodo 使用相机权限。',
+      showActions: false,
+      showSettingsBtn: false
+    });
+
+    const attempts = [
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+      { video: { facingMode: 'environment' }, audio: false },
+      { video: true, audio: false }
+    ];
+
+    let stream = null;
+    let lastErr = null;
+    for (const constraints of attempts) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch (err) {
+        lastErr = err;
+        const name = err && err.name ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+          break;
+        }
+      }
+    }
+
+    if ($('qr-scanner-modal').hidden) {
+      if (stream) stream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+      return;
+    }
+
+    if (!stream) {
+      const errName = lastErr && lastErr.name ? lastErr.name : '';
+      const isDenied = errName === 'NotAllowedError' || errName === 'PermissionDeniedError';
+      setQrScannerState({
+        title: isDenied ? '未获得相机权限' : '无法开启后置相机',
+        desc: isDenied
+          ? '请在应用权限中开启「相机」，或直接点击下方按钮从相册选择二维码截图识别。'
+          : '可能相机正被其他应用占用或设备无可用镜头，可直接从相册选择二维码截图。',
+        showActions: true,
+        showSettingsBtn: isDenied
+      });
+      return;
+    }
+
+    qrStream = stream;
+    const video = $('qr-video');
+    video.srcObject = stream;
+    try {
+      await video.play();
+    } catch (_) {}
+
+    // Configure continuous autofocus & optional torch capability
+    const track = stream.getVideoTracks()[0];
+    if (track && typeof track.getCapabilities === 'function') {
+      try {
+        const caps = track.getCapabilities();
+        if (caps && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+          track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+        }
+        if (caps && caps.torch) {
+          $('btn-qr-torch').hidden = false;
+        }
+      } catch (_) {}
+    }
+
+    setQrScannerState({ live: true });
+    qrTickCount = 0;
+    qrScanTimer = setInterval(scanOneVideoFrame, 160);
+  }
+
+  function scanOneVideoFrame() {
+    if (qrHandlingHit || !qrStream || $('qr-scanner-modal').hidden) return;
+    const video = $('qr-video');
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+
+    if (!qrScanCanvas) {
+      qrScanCanvas = document.createElement('canvas');
+      qrScanCtx = qrScanCanvas.getContext('2d', { willReadFrequently: true });
+    }
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    let sx = 0, sy = 0, sw = vw, sh = vh, dw = vw, dh = vh;
+
+    // Alternate between center high-DPI square crop (ideal for PC screens) and full frame (ideal for close-up)
+    if ((qrTickCount++ & 1) === 0) {
+      const side = Math.floor(Math.min(vw, vh) * 0.76);
+      sx = Math.floor((vw - side) / 2);
+      sy = Math.floor((vh - side) / 2);
+      sw = side;
+      sh = side;
+      const target = Math.min(640, side);
+      dw = target;
+      dh = target;
+    } else {
+      const scale = Math.min(1, 720 / Math.max(vw, vh));
+      dw = Math.max(160, Math.round(vw * scale));
+      dh = Math.max(160, Math.round(vh * scale));
+    }
+
+    if (qrScanCanvas.width !== dw || qrScanCanvas.height !== dh) {
+      qrScanCanvas.width = dw;
+      qrScanCanvas.height = dh;
+    }
+    qrScanCtx.drawImage(video, sx, sy, sw, sh, 0, 0, dw, dh);
+    const imgData = qrScanCtx.getImageData(0, 0, dw, dh);
+    const hit = window.jsQR(imgData.data, dw, dh, { inversionAttempts: 'attemptBoth' });
+    if (hit && hit.data) {
+      handleDecodedQrText(hit.data, 'camera');
+    }
+  }
+
+  async function toggleQrTorch() {
+    if (!qrStream) return;
+    const track = qrStream.getVideoTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    try {
+      qrTorchOn = !qrTorchOn;
+      await track.applyConstraints({ advanced: [{ torch: qrTorchOn }] });
+      $('btn-qr-torch').classList.toggle('active', qrTorchOn);
+    } catch (_) {
+      qrTorchOn = false;
+      $('btn-qr-torch').classList.remove('active');
+      showToast('当前镜头不支持手电筒');
+    }
+  }
+
+  async function handleDecodedQrText(rawText, source) {
+    const cleaned = String(rawText || '').trim();
+    const parsed = parsePairingCode(cleaned);
+    if (!parsed) {
+      if (source === 'camera') {
+        const now = Date.now();
+        if (now - qrLastInvalidToastAt > 2000) {
+          qrLastInvalidToastAt = now;
+          showToast('识别到二维码，但不是 PaperTodo 配对码');
+        }
+      } else {
+        showToast('图片中的二维码不是 PaperTodo 配对码');
+      }
+      return false;
+    }
+
+    qrHandlingHit = true;
+    try {
+      if (navigator.vibrate) navigator.vibrate(45);
+    } catch (_) {}
+
+    closeQrScanner();
+    if ($('input-pair-code')) $('input-pair-code').value = cleaned;
+
+    const ok = await sync.setPairingFromCode(cleaned);
+    qrHandlingHit = false;
+    if (ok) {
+      showToast('扫码配对成功，正在与电脑同步纸片');
+      renderDesk();
+      return true;
+    }
+    showToast('配对码解析失败，请重试');
+    return false;
+  }
+
+  function triggerGalleryQrPick() {
+    const inp = $('qr-file-input');
+    if (!inp) return;
+    qrPickingFile = true;
+    inp.value = '';
+    inp.click();
+    setTimeout(() => { qrPickingFile = false; }, 1200);
+  }
+
+  function decodeQrFromImageElement(img) {
+    if (typeof window.jsQR !== 'function') return null;
+    const nw = img.naturalWidth || img.width;
+    const nh = img.naturalHeight || img.height;
+    if (!nw || !nh) return null;
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const maxEdge = Math.max(nw, nh);
+    const targets = [];
+    for (const dim of [960, 1500, 2200]) {
+      const s = Math.min(1, dim / maxEdge);
+      const w = Math.max(64, Math.round(nw * s));
+      const h = Math.max(64, Math.round(nh * s));
+      if (!targets.some(t => t.w === w && t.h === h)) targets.push({ w, h });
+    }
+
+    for (const t of targets) {
+      canvas.width = t.w;
+      canvas.height = t.h;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, t.w, t.h);
+      ctx.drawImage(img, 0, 0, t.w, t.h);
+      const imgData = ctx.getImageData(0, 0, t.w, t.h);
+      const hit = window.jsQR(imgData.data, t.w, t.h, { inversionAttempts: 'attemptBoth' });
+      if (hit && hit.data) return hit.data;
+    }
+    return null;
+  }
+
+  function decodeQrFromImageFile(file) {
+    if (!file) return;
+    showToast('正在识别图片中的二维码…');
+    const objUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = async () => {
+      try {
+        const text = decodeQrFromImageElement(img);
+        if (text) {
+          await handleDecodedQrText(text, 'album');
+        } else {
+          showToast('未识别到清晰二维码，请确保二维码完整清晰后重试');
+        }
+      } catch (_) {
+        showToast('图片解析失败，请换一张截图重试');
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      showToast('无法读取所选图片');
+    };
+    img.src = objUrl;
+  }
+
+  function openShowQrModal() {
+    const uri = buildCurrentPairingUri();
+    if (!uri) {
+      showToast('请先绑定电脑端房间');
+      return;
+    }
+    if (!window.PaperTodoQrEncode || typeof window.PaperTodoQrEncode.renderToCanvas !== 'function') {
+      showToast('二维码生成模块未加载');
+      return;
+    }
+    try {
+      window.PaperTodoQrEncode.renderToCanvas($('qr-show-canvas'), uri, {
+        dark: '#2E251E',
+        light: '#FFFBF2',
+        quietZone: 3,
+        targetPx: 224
+      });
+      $('qr-show-room').textContent = `房间：${sync.config.roomId}`;
+      $('qr-show-modal').hidden = false;
+    } catch (_) {
+      showToast('生成配对二维码失败');
+    }
   }
 
   // GitHub Release In-App Self-Updater (with China mirror fallback + mandatory SHA-256 verification)
@@ -806,10 +1162,23 @@
     showToast(message || '更新失败');
   };
   window.__onNativeBackPressed = function () {
+    if (!$('qr-scanner-modal').hidden) { closeQrScanner(); return true; }
+    if (!$('qr-show-modal').hidden) { $('qr-show-modal').hidden = true; return true; }
     if (!$('tag-modal').hidden) { $('tag-modal').hidden = true; return true; }
     if (!$('settings-modal').hidden) { $('settings-modal').hidden = true; return true; }
     if (!$('editor-sheet').hidden) { closeEditor(); return true; }
     return false;
+  };
+  window.__onNativePause = function () {
+    if (!$('qr-scanner-modal').hidden) {
+      qrScannerShouldResume = true;
+      stopCameraStreamOnly();
+    }
+  };
+  window.__onNativeResume = function () {
+    if (!$('qr-scanner-modal').hidden && qrScannerShouldResume && !qrPickingFile && !qrStream && !qrHandlingHit) {
+      startQrCameraStream();
+    }
   };
   window.__onNativePairingUri = async function (uri) {
     if (await sync.setPairingFromCode(uri)) {
@@ -822,8 +1191,60 @@
   function bindEvents() {
     $('btn-sync-pill').onclick = openSettingsModal;
     $('btn-settings').onclick = openSettingsModal;
+    $('btn-banner-scan').onclick = openQrScanner;
     $('btn-banner-pair').onclick = openSettingsModal;
     $('btn-settings-close').onclick = () => { $('settings-modal').hidden = true; };
+
+    // QR Scanner & Show-My-QR controls
+    $('btn-pair-scan').onclick = openQrScanner;
+    $('btn-pair-gallery').onclick = triggerGalleryQrPick;
+    $('btn-pair-show-qr').onclick = openShowQrModal;
+    $('btn-qr-close').onclick = closeQrScanner;
+    $('btn-qr-torch').onclick = toggleQrTorch;
+    $('btn-qr-pick-album').onclick = triggerGalleryQrPick;
+    $('btn-qr-state-album').onclick = triggerGalleryQrPick;
+    $('btn-qr-state-retry').onclick = startQrCameraStream;
+    $('btn-qr-state-settings').onclick = () => {
+      if (window.PaperTodoNative && typeof window.PaperTodoNative.openAppSettings === 'function') {
+        window.PaperTodoNative.openAppSettings();
+      }
+    };
+    $('btn-qr-manual').onclick = () => {
+      closeQrScanner();
+      openSettingsModal();
+      setTimeout(() => $('input-pair-code').focus(), 80);
+    };
+    $('qr-file-input').onchange = (e) => {
+      qrPickingFile = false;
+      const f = e.target && e.target.files && e.target.files[0];
+      if (f) decodeQrFromImageFile(f);
+      e.target.value = '';
+    };
+    $('btn-qr-show-close').onclick = () => { $('qr-show-modal').hidden = true; };
+    $('btn-qr-show-copy').onclick = async () => {
+      const uri = buildCurrentPairingUri();
+      if (!uri) return;
+      try {
+        if (window.PaperTodoNative && typeof window.PaperTodoNative.copyText === 'function') {
+          window.PaperTodoNative.copyText(uri);
+        } else if (navigator.clipboard) {
+          await navigator.clipboard.writeText(uri);
+        }
+        showToast('已复制加密配对码');
+      } catch (_) {
+        showToast('复制失败');
+      }
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (!$('qr-scanner-modal').hidden) {
+          qrScannerShouldResume = true;
+          stopCameraStreamOnly();
+        }
+      } else if (!$('qr-scanner-modal').hidden && qrScannerShouldResume && !qrPickingFile && !qrStream && !qrHandlingHit) {
+        startQrCameraStream();
+      }
+    });
 
     $('btn-search-toggle').onclick = () => {
       const d = $('search-drawer');
@@ -1030,7 +1451,7 @@
     $('btn-install-update').onclick = startInAppUpdateInstall;
 
     // Close modals when tapping backdrop
-    ['settings-modal', 'tag-modal'].forEach(id => {
+    ['settings-modal', 'tag-modal', 'qr-show-modal'].forEach(id => {
       $(id).onclick = (e) => {
         if (e.target === $(id)) $(id).hidden = true;
       };
@@ -1047,10 +1468,15 @@
     sync.ledger = Object.assign(sync.ledger, demo);
     sync._saveLedger();
     if (demo._mockConnected) {
-      sync.config.roomId = 'pt_demo';
+      sync.config.roomId = 'pt_demo_room88';
       sync.config.secretKey = 'demo_secret_key_for_visual_audit_1234';
       sync.status = 'connected';
       updateSyncStatusUi('connected', '0.3s');
+    } else if (demo._mockUnpaired) {
+      sync.config.roomId = '';
+      sync.config.secretKey = '';
+      sync.status = 'unpaired';
+      updateSyncStatusUi('unpaired', '');
     }
     renderDesk();
   };
@@ -1061,6 +1487,22 @@
   };
   window.__paperTodoOpenEditor = openEditor;
   window.__paperTodoOpenSettings = openSettingsModal;
+  window.__paperTodoOpenShowQr = openShowQrModal;
+  window.__paperTodoOpenQrScannerPreview = function (stateMode) {
+    $('qr-scanner-modal').hidden = false;
+    if (stateMode === 'denied') {
+      setQrScannerState({
+        title: '未获得相机权限',
+        desc: '请在应用权限中开启「相机」，或直接点击下方按钮从相册选择二维码截图识别。',
+        showActions: true,
+        showSettingsBtn: false
+      });
+    } else {
+      setQrScannerState({ live: true });
+    }
+  };
+  window.__paperTodoDecodeQrImage = decodeQrFromImageElement;
+  window.__paperTodoHandleDecodedQr = handleDecodedQrText;
 
   bindEvents();
   applyThemePrefs();

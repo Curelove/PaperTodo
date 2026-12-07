@@ -1,8 +1,10 @@
 package com.papertodo.mobile;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -10,6 +12,8 @@ import android.os.Bundle;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsetsController;
+import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -26,16 +30,20 @@ import java.util.Map;
 /**
  * Lightweight native Android shell for PaperTodo Mobile.
  * Serves local assets over a secure virtual HTTPS origin ({@code https://papertodo.local/})
- * so WebCrypto, persistent localStorage, and WSS real-time sync work cleanly on Android 10–15.
+ * so WebCrypto, camera QR scanning, persistent localStorage, and WSS real-time sync work cleanly on Android 10–15.
  */
 public final class MainActivity extends Activity {
     private static final String VIRTUAL_HOST = "papertodo.local";
     private static final String START_URL = "https://" + VIRTUAL_HOST + "/index.html";
+    private static final int REQ_CAMERA_PERMISSION = 1001;
+    private static final int REQ_FILE_CHOOSER = 1002;
 
     private WebView webView;
     private PaperTodoBridge bridge;
     private String pendingPairingUri;
     private boolean pageLoaded;
+    private PermissionRequest pendingVideoPermissionRequest;
+    private ValueCallback<Uri[]> pendingFileChooserCallback;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -54,12 +62,84 @@ public final class MainActivity extends Activity {
         s.setLoadWithOverviewMode(true);
         s.setBuiltInZoomControls(false);
         s.setDisplayZoomControls(false);
+        s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
 
         bridge = new PaperTodoBridge(this);
         webView.addJavascriptInterface(bridge, "PaperTodoNative");
 
-        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                if (request == null) return;
+                Uri origin = request.getOrigin();
+                if (origin == null || !VIRTUAL_HOST.equalsIgnoreCase(origin.getHost())) {
+                    request.deny();
+                    return;
+                }
+                boolean wantsVideo = false;
+                String[] resources = request.getResources();
+                if (resources != null) {
+                    for (String r : resources) {
+                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
+                            wantsVideo = true;
+                            break;
+                        }
+                    }
+                }
+                if (!wantsVideo) {
+                    request.deny();
+                    return;
+                }
+                runOnUiThread(() -> {
+                    if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                    } else {
+                        if (pendingVideoPermissionRequest != null) {
+                            try {
+                                pendingVideoPermissionRequest.deny();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        pendingVideoPermissionRequest = request;
+                        requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERMISSION);
+                    }
+                });
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (pendingVideoPermissionRequest == request) {
+                    pendingVideoPermissionRequest = null;
+                }
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
+                if (pendingFileChooserCallback != null) {
+                    try {
+                        pendingFileChooserCallback.onReceiveValue(null);
+                    } catch (Exception ignored) {
+                    }
+                    pendingFileChooserCallback = null;
+                }
+                pendingFileChooserCallback = filePathCallback;
+                try {
+                    Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);
+                    pick.setType("image/*");
+                    Intent chooser = Intent.createChooser(pick, "选择二维码图片");
+                    startActivityForResult(chooser, REQ_FILE_CHOOSER);
+                    return true;
+                } catch (Exception e) {
+                    if (pendingFileChooserCallback != null) {
+                        pendingFileChooserCallback.onReceiveValue(null);
+                        pendingFileChooserCallback = null;
+                    }
+                    return false;
+                }
+            }
+        });
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -137,6 +217,59 @@ public final class MainActivity extends Activity {
         super.onResume();
         if (bridge != null) {
             bridge.onActivityResumed();
+        }
+        evalJs("window.__onNativeResume && window.__onNativeResume();");
+    }
+
+    @Override
+    protected void onPause() {
+        evalJs("window.__onNativePause && window.__onNativePause();");
+        super.onPause();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA_PERMISSION) {
+            PermissionRequest pending = pendingVideoPermissionRequest;
+            pendingVideoPermissionRequest = null;
+            boolean granted = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (pending != null) {
+                try {
+                    if (granted) {
+                        pending.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                    } else {
+                        pending.deny();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_FILE_CHOOSER) {
+            ValueCallback<Uri[]> cb = pendingFileChooserCallback;
+            pendingFileChooserCallback = null;
+            if (cb != null) {
+                Uri[] result = null;
+                if (resultCode == RESULT_OK && data != null) {
+                    Uri single = data.getData();
+                    if (single != null) {
+                        result = new Uri[]{single};
+                    } else {
+                        result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                    }
+                }
+                try {
+                    cb.onReceiveValue(result);
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 

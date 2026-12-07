@@ -166,6 +166,25 @@ public final class PaperTodoBridge {
         activity.applySystemBars(hexColor, isDarkTheme);
     }
 
+    @JavascriptInterface
+    public boolean hasCameraPermission() {
+        return activity.checkSelfPermission(android.Manifest.permission.CAMERA)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    @JavascriptInterface
+    public void openAppSettings() {
+        activity.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + activity.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(intent);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
     /**
      * Fetches latest release metadata from GitHub Releases API, falling back automatically to
      * rate-limit-free releases.atom + expanded_assets and China mirror proxies if needed.
