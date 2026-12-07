@@ -45,7 +45,7 @@ public sealed partial class AppController
         if (State.DeepCapsuleGapSize == normalized) return;
         State.DeepCapsuleGapSize = normalized;
         SaveNow();
-        ArrangeDeepCapsules(animate: State.EnableAnimations);
+        ArrangeDeepCapsules(animate: AnimationHelper.IsEnabled);
         RefreshSettingsWindowContent();
     }
 

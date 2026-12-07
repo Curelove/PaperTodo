@@ -10,6 +10,9 @@ internal static class FullscreenForegroundWindowDetector
     private const uint GaRootOwner = 3;
     private const int GwlStyle = -16;
     private const int GwlExStyle = -20;
+    private const int WsMaximize = 0x01000000;
+    private const int WsCaption = 0x00C00000;
+    private const int WsExTransparent = 0x00000020;
     private const int WsExToolWindow = 0x00000080;
     private const int DwmwaExtendedFrameBounds = 9;
     private const int DwmwaCloaked = 14;
@@ -22,9 +25,100 @@ internal static class FullscreenForegroundWindowDetector
     private static uint _foregroundSessionProcessId;
     private static IntPtr _trackedFullscreenWindow;
     private static readonly HashSet<IntPtr> _ignoredSessionFullscreenWindows = new();
+    private static readonly HashSet<IntPtr> _confirmedFullscreenHwnds = new();
     private static long _lastRelatedForegroundTick;
     private static IntPtr _temporaryContinuationWindow;
     private static long _temporaryContinuationStartedTick;
+
+    /// <summary>
+    /// Scans all connected monitors in top-to-bottom Z-order and returns a map of
+    /// normalized queue monitor key -> visible fullscreen external HWND.
+    /// Click-through overlays and maximized windows over an auto-hidden taskbar are excluded.
+    /// </summary>
+    public static Dictionary<string, IntPtr> ScanFullscreenMonitors()
+    {
+        var result = new Dictionary<string, IntPtr>(StringComparer.Ordinal);
+        var occludedAreaByMonitor = new Dictionary<IntPtr, long>();
+        var resolvedMonitors = new HashSet<IntPtr>();
+        var shellWindow = GetShellWindow();
+
+        _confirmedFullscreenHwnds.RemoveWhere(hwnd => !IsWindow(hwnd) || !IsVisibleWindow(hwnd));
+
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsCandidateExternalWindow(hwnd, shellWindow))
+            {
+                return true;
+            }
+
+            var exStyle = GetWindowLong(hwnd, GwlExStyle);
+            if ((exStyle & WsExTransparent) != 0)
+            {
+                return true;
+            }
+
+            if (!TryGetWindowBounds(hwnd, out var rect) ||
+                !TryGetMonitorInfoExForRect(rect, out var monitorHandle, out var monitorInfo))
+            {
+                return true;
+            }
+
+            if (resolvedMonitors.Contains(monitorHandle))
+            {
+                return true;
+            }
+
+            var monitorRect = monitorInfo.Monitor;
+            var monitorArea = Math.Max(1L, (long)monitorRect.Width * monitorRect.Height);
+            var style = GetWindowLong(hwnd, GwlStyle);
+            var coversMonitor = CoversMonitor(rect, monitorRect) ||
+                (TryGetRawWindowBounds(hwnd, out var rawRect) && CoversMonitor(rawRect, monitorRect));
+            var workAreaCoversMonitor = CoversMonitor(monitorInfo.WorkArea, monitorRect);
+            var isNormalMaximizedOverAutoHiddenTaskbar =
+                workAreaCoversMonitor &&
+                (style & WsMaximize) != 0 &&
+                (style & WsCaption) == WsCaption &&
+                !_confirmedFullscreenHwnds.Contains(hwnd);
+
+            if (coversMonitor && !isNormalMaximizedOverAutoHiddenTaskbar)
+            {
+                if (!workAreaCoversMonitor || (style & WsCaption) != WsCaption)
+                {
+                    _confirmedFullscreenHwnds.Add(hwnd);
+                }
+
+                occludedAreaByMonitor.TryGetValue(monitorHandle, out var occluded);
+                if (occluded < monitorArea * 32 / 100)
+                {
+                    var key = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(monitorInfo.DeviceNameString);
+                    result[key] = hwnd;
+                }
+
+                resolvedMonitors.Add(monitorHandle);
+                return true;
+            }
+
+            var interLeft = Math.Max(rect.Left, monitorRect.Left);
+            var interTop = Math.Max(rect.Top, monitorRect.Top);
+            var interRight = Math.Min(rect.Right, monitorRect.Right);
+            var interBottom = Math.Min(rect.Bottom, monitorRect.Bottom);
+            if (interRight > interLeft && interBottom > interTop)
+            {
+                var interArea = (long)(interRight - interLeft) * (interBottom - interTop);
+                occludedAreaByMonitor.TryGetValue(monitorHandle, out var prev);
+                var updated = prev + interArea;
+                occludedAreaByMonitor[monitorHandle] = updated;
+                if (updated >= monitorArea * 32 / 100)
+                {
+                    resolvedMonitors.Add(monitorHandle);
+                }
+            }
+
+            return true;
+        }, IntPtr.Zero);
+
+        return result;
+    }
 
     public static bool IsForegroundFullscreen()
     {
@@ -345,6 +439,31 @@ internal static class FullscreenForegroundWindowDetector
         return GetMonitorInfo(monitor, ref monitorInfo);
     }
 
+    private static bool TryGetMonitorInfoExForRect(Rectangle rect, out IntPtr monitor, out MonitorInfoEx monitorInfo)
+    {
+        monitor = IntPtr.Zero;
+        monitorInfo = default;
+        if (rect.IsEmpty ||
+            rect.Width < MinCandidateSize ||
+            rect.Height < MinCandidateSize)
+        {
+            return false;
+        }
+
+        var windowRect = rect;
+        monitor = MonitorFromRect(ref windowRect, MonitorDefaultToNearest);
+        if (monitor == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        monitorInfo = new MonitorInfoEx
+        {
+            Size = Marshal.SizeOf<MonitorInfoEx>()
+        };
+        return GetMonitorInfoEx(monitor, ref monitorInfo);
+    }
+
     private static bool IsFullscreenRect(Rectangle windowRect, Rectangle monitorRect)
     {
         return CoversMonitor(windowRect, monitorRect);
@@ -386,7 +505,7 @@ internal static class FullscreenForegroundWindowDetector
     private static bool IsShellClassWindow(IntPtr hwnd)
     {
         var className = GetWindowClassName(hwnd);
-        return className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
+        return className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "XamlExplorerHostIslandWindow";
     }
 
     private static bool TryGetWindowBounds(IntPtr hwnd, out Rectangle rect)
@@ -663,6 +782,9 @@ internal static class FullscreenForegroundWindowDetector
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")]
+    private static extern bool GetMonitorInfoEx(IntPtr hMonitor, ref MonitorInfoEx lpmi);
+
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -728,5 +850,20 @@ internal static class FullscreenForegroundWindowDetector
         public Rectangle Monitor;
         public Rectangle WorkArea;
         public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct MonitorInfoEx
+    {
+        public int Size;
+        public Rectangle Monitor;
+        public Rectangle WorkArea;
+        public uint Flags;
+
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+        public char[] Device;
+
+        public readonly string DeviceNameString =>
+            Device == null ? string.Empty : new string(Device).TrimEnd('\0');
     }
 }

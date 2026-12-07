@@ -38,11 +38,13 @@ public sealed partial class PaperWindow
     private const int WmKeyDown = 0x0100;
     private const int WmSysCommand = 0x0112;
     private const int WmSettingChange = 0x001A;
+    private const int WmMouseActivate = 0x0021;
     private const int WmDisplayChange = 0x007E;
     private const int WmNcHitTest = 0x0084;
     private const int WmDpiChanged = 0x02E0;
     private const int WmWindowPosChanged = 0x0047;
     private const int WmGetMinMaxInfo = 0x0024;
+    private const int MaNoActivate = 3;
     private const int HtLeft = 10;
     private const int HtRight = 11;
     private const int HtTop = 12;

@@ -83,13 +83,53 @@ public static class ExternalMarkdownFileExtensions
 
 public static class FullscreenTopmostModes
 {
+    public const string Conceal = "conceal";
     public const string Avoid = "avoid";
     public const string StayOnTop = "stayOnTop";
 
-    public static string Normalize(string? mode)
+    public static string Normalize(string? mode) => mode switch
     {
-        return mode is StayOnTop ? StayOnTop : Avoid;
-    }
+        Conceal => Conceal,
+        StayOnTop => StayOnTop,
+        Avoid => Avoid,
+        _ => Conceal
+    };
+}
+
+public static class FullscreenStripOpacities
+{
+    public const int Default = 40;
+    public const int Minimum = 0;
+    public const int Maximum = 100;
+    public const int Step = 10;
+
+    public static int Normalize(int value) => Math.Clamp(value, Minimum, Maximum);
+}
+
+public static class MotionLevels
+{
+    public const string Rich = "rich";
+    public const string Standard = "standard";
+    public const string Subtle = "subtle";
+    public const string Off = "off";
+
+    public static bool IsValid(string? level) =>
+        level is Rich or Standard or Subtle or Off;
+
+    public static string FromLegacy(bool enableAnimations) =>
+        enableAnimations ? Standard : Off;
+
+    public static bool ToEnableAnimations(string? level) =>
+        Normalize(level) != Off;
+
+    public static string Normalize(string? level, bool fallbackEnableAnimations = true) => level switch
+    {
+        Rich => Rich,
+        Standard => Standard,
+        Subtle => Subtle,
+        Off => Off,
+        _ => fallbackEnableAnimations ? Standard : Off
+    };
 }
 
 /// <summary>
@@ -136,6 +176,23 @@ public static class DeepCapsuleGapSizes
         Narrow => StandardGap - VariantDelta,
         Wide => StandardGap + VariantDelta,
         _ => StandardGap
+    };
+}
+
+public static class EmptyCapsuleVisualModes
+{
+    public const string Off = "off";
+    public const string Mist = "mist";
+    public const string Dashed = "dashed";
+
+    public static bool IsValid(string? mode) =>
+        mode is Off or Mist or Dashed;
+
+    public static string Normalize(string? mode) => mode switch
+    {
+        Off => Off,
+        Dashed => Dashed,
+        _ => Mist
     };
 }
 
@@ -319,14 +376,24 @@ public sealed class AppState
     public bool ShowDeepCapsuleWhileExpanded { get; set; } = true;
     public bool HideEdgeCapsuleCloseButtonOnHover { get; set; }
     public bool CollapseExpandedDeepCapsuleOnClick { get; set; }
+    public bool AllowDeepCapsuleCrossEdgeDrag { get; set; }
+    public string EmptyCapsuleVisualMode { get; set; } = EmptyCapsuleVisualModes.Mist;
+    public bool EnableNoteLinkClick { get; set; } = true;
+    public List<string> SavedPaperTags { get; set; } = new();
+    public bool SavedPaperTagsInitialized { get; set; }
     public bool EnableAnimations { get; set; } = true;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MotionLevel { get; set; }
     public bool EnableToolTips { get; set; } = true;
     /// <summary>
     /// Paper ResizeGrip: standard / soft (50% transparent) / hidden (no dots; all edges resize).
     /// Dot color is Windows ControlDark with a light scheme tint.
     /// </summary>
     public string ResizeGripMode { get; set; } = ResizeGripModes.Soft;
-    public string FullscreenTopmostMode { get; set; } = FullscreenTopmostModes.Avoid;
+    public string FullscreenTopmostMode { get; set; } = FullscreenTopmostModes.Conceal;
+    public bool FullscreenConcealMigratedV1 { get; set; }
+    public int FullscreenStripIdleOpacity { get; set; } = FullscreenStripOpacities.Default;
+    public bool FullscreenTaskbarGuard { get; set; } = true;
     public bool UsePersistentPowerShellProcess { get; set; }
     public bool PreferPowerShell7 { get; set; } = true;
     public bool HideScriptRunWindow { get; set; } = true;
@@ -366,6 +433,7 @@ public sealed class PaperData
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Type { get; set; } = PaperTypes.Todo;
     public string Title { get; set; } = "";
+    public string Tag { get; set; } = "";
 
     public double X { get; set; } = 120;
     public double Y { get; set; } = 120;

@@ -7,6 +7,8 @@ public static class PaperTitles
     // Hard storage / edit cap in Unicode text elements (≈ full-width characters for CJK).
     // Titles are never stored longer than this regardless of the user setting.
     public const int MaxTitleLength = 20;
+    public const int MaxTagLength = 8;
+    public const string DefaultPendingSendTag = "待发";
 
     // User-configurable display/edit cap (Settings → 标题最大长度), within MaxTitleLength.
     public const int DefaultMaxTitleLength = 6;
@@ -46,6 +48,13 @@ public static class PaperTitles
         var cleaned = (title ?? "").Trim();
         cleaned = string.Join("", cleaned.Where(ch => !char.IsControl(ch)));
         return TakeTextElements(cleaned, Math.Clamp(maxLength, 1, MaxTitleLength));
+    }
+
+    public static string CleanTag(string? tag)
+    {
+        var cleaned = (tag ?? "").Trim();
+        cleaned = string.Join("", cleaned.Where(ch => !char.IsControl(ch)));
+        return TakeTextElements(cleaned, MaxTagLength);
     }
 
     public static string EffectiveTitle(PaperData paper, int fallbackNumber)

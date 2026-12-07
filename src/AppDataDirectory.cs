@@ -10,7 +10,24 @@ namespace PaperTodo;
 /// </summary>
 internal static class AppDataDirectory
 {
-    public static string Current { get; } = Resolve();
+    private static string? _isolatedOverrideDirectory;
+    private static string? _resolvedDefault;
+
+    public static string Current => _isolatedOverrideDirectory ?? (_resolvedDefault ??= Resolve());
+
+    public static bool IsIsolated => !string.IsNullOrEmpty(_isolatedOverrideDirectory);
+
+    public static void ConfigureIsolatedOverride(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return;
+        }
+
+        var fullPath = Path.GetFullPath(directory.Trim());
+        Directory.CreateDirectory(fullPath);
+        _isolatedOverrideDirectory = fullPath;
+    }
 
     public static bool IsPackaged
     {

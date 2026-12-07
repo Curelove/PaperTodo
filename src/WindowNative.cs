@@ -15,6 +15,7 @@ internal static partial class WindowNative
     private const uint GwOwner = 4;
     private const int WsExNoActivate = 0x08000000;
     private const int WsExTopmost = 0x00000008;
+    private const int WsExTransparent = 0x00000020;
     private const int WsExToolWindow = 0x00000080;
     private const int WsExAppWindow = 0x00040000;
     private const int WmNcLButtonDown = 0x00A1;
@@ -59,7 +60,9 @@ internal static partial class WindowNative
 
     // WS_EX_NOACTIVATE: the window can never become foreground, so clicking it never steals
     // focus from (and forces a repaint of) whatever app was in front — the click "flash".
-    public static void ApplyNoActivateStyle(Window window)
+    public static void ApplyNoActivateStyle(Window window) => SetNoActivateStyle(window, true);
+
+    public static void SetNoActivateStyle(Window window, bool noActivate)
     {
         var handle = new WindowInteropHelper(window).Handle;
         if (handle == IntPtr.Zero)
@@ -68,7 +71,41 @@ internal static partial class WindowNative
         }
 
         var exStyle = GetWindowLong(handle, GwlExStyle);
-        SetWindowLong(handle, GwlExStyle, exStyle | WsExNoActivate);
+        var desired = noActivate ? (exStyle | WsExNoActivate) : (exStyle & ~WsExNoActivate);
+        if (desired != exStyle)
+        {
+            SetWindowLong(handle, GwlExStyle, desired);
+        }
+    }
+
+    public static void ApplyClickThroughToolWindowStyle(Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        if (handle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var exStyle = GetWindowLong(handle, GwlExStyle);
+        var desired = (exStyle | WsExNoActivate | WsExToolWindow | WsExTransparent) & ~WsExAppWindow;
+        if (desired != exStyle)
+        {
+            SetWindowLong(handle, GwlExStyle, desired);
+        }
+    }
+
+    public static void SendWindowToBottomNoActivate(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero || !IsWindow(handle))
+        {
+            return;
+        }
+
+        _ = SetWindowPos(
+            handle,
+            HwndBottom,
+            0, 0, 0, 0,
+            SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoOwnerZOrder);
     }
 
     public static void ApplyWindowSwitcherVisibility(

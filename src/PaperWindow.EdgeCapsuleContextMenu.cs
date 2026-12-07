@@ -7,14 +7,23 @@ namespace PaperTodo;
 
 public sealed partial class PaperWindow
 {
-    private ContextMenu BuildDeepCapsuleSlotContextMenu()
+    private ContextMenu GetOrCreateDeepCapsuleSlotContextMenu()
     {
-        var menu = BuildPaperContextMenu(forDeepCapsuleSlot: true);
+        if (_deepCapsuleSlotContextMenu != null)
+        {
+            return _deepCapsuleSlotContextMenu;
+        }
 
+        var menu = CreateLazyPaperContextMenu(forDeepCapsuleSlot: true);
         menu.Opened += (_, _) => _deepCapsuleContextMenuSession.HandleOpened(menu);
         menu.Closed += (_, _) => _deepCapsuleContextMenuSession.HandleClosed(menu);
-
+        _deepCapsuleSlotContextMenu = menu;
         return menu;
+    }
+
+    private void PrepareDeepCapsuleSlotContextMenu(ContextMenu menu)
+    {
+        EnsurePaperContextMenuPopulated(menu, forDeepCapsuleSlot: true);
     }
 
     private void QueueCloseDeepCapsuleSlotContextMenu() =>

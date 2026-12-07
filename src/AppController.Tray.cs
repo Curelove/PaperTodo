@@ -1240,7 +1240,9 @@ public sealed partial class AppController
 
     private string PaperLabel(PaperData paper)
     {
-        return PaperCapsuleTitle(paper);
+        var title = PaperCapsuleTitle(paper);
+        var tag = PaperTitles.CleanTag(paper.Tag);
+        return string.IsNullOrEmpty(tag) ? title : $"[{tag}] {title}";
     }
 
     private string PaperTypeIcon(PaperData paper)

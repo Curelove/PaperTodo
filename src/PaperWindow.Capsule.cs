@@ -59,27 +59,29 @@ public sealed partial class PaperWindow
             return;
         }
 
-        if (CanDisplayAsCapsule())
+        var canCollapse = CanDisplayAsCapsule();
+        var targetGlyph = canCollapse ? PaperIconGlyph.CollapseMinus : PaperIconGlyph.CloseCross;
+        if (_closeButton.Content is Viewbox existing)
         {
-            _closeButton.Content = "─";
-            _closeButton.ToolTip = Strings.Get("ToolTipCollapseToCapsule");
-            _closeButton.Cursor = Cursors.Hand;
+            PaperIcons.SetGlyph(existing, targetGlyph);
         }
         else
         {
-            _closeButton.Content = "×";
-            _closeButton.ToolTip = Strings.Get("ToolTipHideThisPaper");
-            _closeButton.Cursor = Cursors.Hand;
+            _closeButton.Content = PaperIcons.Create(targetGlyph, AppTypography.Scale(12.5));
         }
+        _closeButton.ToolTip = canCollapse
+            ? Strings.Get("ToolTipCollapseToCapsule")
+            : Strings.Get("ToolTipHideThisPaper");
+        _closeButton.Cursor = Cursors.Hand;
+    }
+
+    internal void RefreshTagMenusFromController()
+    {
+        RefreshPaperContextMenus();
     }
 
     private void RefreshPaperContextMenus()
     {
-        if (!_isShellBuilt)
-        {
-            return;
-        }
-
         if (IsPaperContextMenuInteractionActive)
         {
             _paperContextMenuRefreshPending = true;
@@ -87,32 +89,9 @@ public sealed partial class PaperWindow
         }
 
         _paperContextMenuRefreshPending = false;
-
-        // WPF ContextMenu instances cannot be shared by multiple owners.
-        _paperChrome.ContextMenu = BuildPaperContextMenu();
-
-        if (_capsuleLeftArea != null)
+        unchecked
         {
-            _capsuleLeftArea.ContextMenu = BuildPaperContextMenu();
-        }
-
-        if (_capsuleCloseArea != null)
-        {
-            _capsuleCloseArea.ContextMenu = BuildPaperContextMenu();
-        }
-
-        if (_edgeCapsuleHost != null)
-        {
-            _edgeCapsuleHost.SetContextMenu(BuildDeepCapsuleSlotContextMenu());
-        }
-
-        if (_noteBox != null)
-        {
-            _notePreviewContextMenu = BuildPaperContextMenu();
-            if (_noteBox.IsPreviewMode)
-            {
-                _noteBox.ContextMenu = _notePreviewContextMenu;
-            }
+            _paperContextMenuRevision++;
         }
     }
 
@@ -177,26 +156,140 @@ public sealed partial class PaperWindow
         SetCollapsedState(false, animate: true, alignExpandedToDockedEdge: wasDeepCapsulePlaced);
     }
 
-    private void RefreshCapsuleLabel()
+    private bool IsDistinguishEmptyCapsuleEnabled() =>
+        EmptyCapsuleVisualModes.Normalize(_controller.State.EmptyCapsuleVisualMode) != EmptyCapsuleVisualModes.Off;
+
+    private string EffectiveEmptyCapsuleVisualMode()
     {
-        if (_capsuleLabelText == null)
+        var configured = EmptyCapsuleVisualModes.Normalize(_controller.State.EmptyCapsuleVisualMode);
+        if (configured == EmptyCapsuleVisualModes.Off || IsCurrentScriptCapsule() || !_liveIsEmpty)
+        {
+            return EmptyCapsuleVisualModes.Off;
+        }
+
+        return configured;
+    }
+
+    internal void RefreshCapsuleEmptyStateIfChanged()
+    {
+        var isEmpty = _controller.IsPaperEmpty(_paper);
+        if (isEmpty == _liveIsEmpty)
         {
             return;
         }
 
-        _capsuleLabelText.Text = _controller.PaperCapsuleTitle(_paper);
-        _capsuleLabelText.ToolTip = _controller.PaperTitleText(_paper);
-        if (_capsuleIconText != null)
+        _liveIsEmpty = isEmpty;
+        ApplyCapsuleEmptyVisuals();
+    }
+
+    public void UpdateEmptyCapsuleVisualMode()
+    {
+        _liveIsEmpty = _controller.IsPaperEmpty(_paper);
+        ApplyCapsuleEmptyVisuals();
+    }
+
+    private void ApplyCapsuleEmptyVisuals()
+    {
+        ApplyNormalCapsuleEmptyVisuals();
+        if (_paper.IsCollapsed && _paperChrome != null)
         {
-            _capsuleIconText.Text = CapsuleIconText();
-            _capsuleIconText.FontSize = CapsuleIconFontSizeForCurrentPaper();
-            _capsuleIconText.Foreground = BrightWeakTextBrush;
+            ApplyPaperChromePresentation();
         }
-        if (_capsuleShell != null)
+
+        _edgeCapsuleHost?.UpdateEmptyVisualState(
+            CurrentCapsuleIconKind(),
+            EffectiveEmptyCapsuleVisualMode(),
+            IsDistinguishEmptyCapsuleEnabled());
+    }
+
+    private void ApplyNormalCapsuleEmptyVisuals()
+    {
+        var emptyMode = EffectiveEmptyCapsuleVisualMode();
+        var distinguishEnabled = IsDistinguishEmptyCapsuleEnabled();
+        var isEmptyVisual = emptyMode != EmptyCapsuleVisualModes.Off;
+        var emphasized = _isNormalCapsuleHovered;
+
+        if (_capsuleIconView != null)
         {
-            _capsuleShell.Width = CapsuleShellLayoutWidth();
+            PaperIcons.SetGlyph(_capsuleIconView, PaperIcons.ForCapsuleKind(CurrentCapsuleIconKind(), isEmptyVisual));
+            var sz = Math.Max(11.5, CapsuleIconFontSizeForCurrentPaper());
+            _capsuleIconView.Width = sz;
+            _capsuleIconView.Height = sz;
+            var iconBrush = emptyMode switch
+            {
+                EmptyCapsuleVisualModes.Mist => emphasized ? BrightWeakTextBrush : Theme.EmptyCapsuleMistIconBrush,
+                EmptyCapsuleVisualModes.Dashed => emphasized ? BrightWeakTextBrush : Theme.EmptyCapsuleDashedIconBrush,
+                _ => distinguishEnabled ? Theme.CapsuleFilledIconBrush : BrightWeakTextBrush
+            };
+            PaperIcons.SetBrush(_capsuleIconView, iconBrush);
         }
-        UpdateCapsuleClosePlacement();
+
+        if (_capsuleLabelText != null)
+        {
+            _capsuleLabelText.Foreground = emptyMode switch
+            {
+                EmptyCapsuleVisualModes.Mist => emphasized ? WeakTextBrush : Theme.EmptyCapsuleMistTextBrush,
+                EmptyCapsuleVisualModes.Dashed => emphasized ? WeakTextBrush : Theme.EmptyCapsuleDashedTextBrush,
+                _ => distinguishEnabled ? Theme.CapsuleFilledTextBrush : WeakTextBrush
+            };
+        }
+
+        if (_capsuleTagBadge != null)
+        {
+            _capsuleTagBadge.Opacity = emptyMode switch
+            {
+                EmptyCapsuleVisualModes.Mist => emphasized ? 1.0 : 0.68,
+                EmptyCapsuleVisualModes.Dashed => emphasized ? 1.0 : 0.78,
+                _ => 1.0
+            };
+        }
+    }
+
+    private void SetNormalCapsuleHovered(bool hovered)
+    {
+        if (_isNormalCapsuleHovered == hovered)
+        {
+            return;
+        }
+
+        _isNormalCapsuleHovered = hovered;
+        ApplyNormalCapsuleEmptyVisuals();
+        if (_paper.IsCollapsed && _paperChrome != null)
+        {
+            ApplyPaperChromePresentation();
+        }
+    }
+
+    private void RefreshCapsuleLabel()
+    {
+        _liveIsEmpty = _controller.IsPaperEmpty(_paper);
+        if (_capsuleLabelText != null)
+        {
+            var tooltip = _controller.PaperTooltipText(_paper);
+            _capsuleLabelText.Text = _controller.PaperCapsuleTitle(_paper);
+            _capsuleLabelText.ToolTip = tooltip;
+            if (_capsuleTagBadge != null && _capsuleTagText != null)
+            {
+                var tag = PaperTitles.CleanTag(_paper.Tag);
+                var hasTag = !string.IsNullOrEmpty(tag);
+                _capsuleTagText.Text = tag;
+                _capsuleTagText.Foreground = TextBrush;
+                _capsuleTagText.FontFamily = CapsuleLabelFontFamily;
+                _capsuleTagText.FontSize = CapsuleTagFontSize;
+                _capsuleTagBadge.Background = CapsuleTagBgBrush;
+                _capsuleTagBadge.BorderBrush = CapsuleTagBorderBrush;
+                _capsuleTagBadge.ToolTip = tooltip;
+                _capsuleTagBadge.Visibility = hasTag ? Visibility.Visible : Visibility.Collapsed;
+            }
+            ApplyNormalCapsuleEmptyVisuals();
+            if (_capsuleShell != null)
+            {
+                _capsuleShell.Width = CapsuleShellLayoutWidth();
+            }
+            ApplyCurrentCollapsedCapsuleWidth();
+            UpdateCapsuleClosePlacement();
+        }
+
         RefreshDeepCapsuleSlotLabel();
     }
 
@@ -209,7 +302,12 @@ public sealed partial class PaperWindow
 
         _edgeCapsuleHost.SetLabel(
             _controller.PaperCapsuleTitle(_paper),
-            _controller.PaperTitleText(_paper));
+            _controller.PaperTooltipText(_paper),
+            _paper.Tag);
+        _edgeCapsuleHost.UpdateEmptyVisualState(
+            CurrentCapsuleIconKind(),
+            EffectiveEmptyCapsuleVisualMode(),
+            IsDistinguishEmptyCapsuleEnabled());
         ScheduleDeepCapsuleSlotMeasureRefresh();
     }
 
@@ -310,18 +408,39 @@ public sealed partial class PaperWindow
             Margin = new Thickness(CapsuleLeftPadding, 0, 0, 0)
         };
 
-        var iconText = new TextBlock
+        var iconView = PaperIcons.Create(
+            PaperIcons.ForCapsuleKind(CurrentCapsuleIconKind()),
+            Math.Max(11.5, CapsuleIconFontSizeForCurrentPaper()),
+            BrightWeakTextBrush);
+        iconView.VerticalAlignment = VerticalAlignment.Center;
+        _capsuleIconView = iconView;
+        leftStack.Children.Add(iconView);
+
+        var capsuleTagText = new TextBlock
         {
-            Text = CapsuleIconText(),
-            Foreground = BrightWeakTextBrush,
-            // Explicit font so the rendered glyph matches what MeasureCapsuleTextWidth measures.
-            FontFamily = AppTypography.SymbolFontFamily,
-            FontSize = CapsuleIconFontSizeForCurrentPaper(),
+            Foreground = TextBrush,
+            FontFamily = CapsuleLabelFontFamily,
+            FontSize = CapsuleTagFontSize,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         };
-        _capsuleIconText = iconText;
-        leftStack.Children.Add(iconText);
+        AppTypography.ApplyTextRendering(capsuleTagText);
+        var capsuleTagBadge = new Border
+        {
+            Background = CapsuleTagBgBrush,
+            BorderBrush = CapsuleTagBorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(RadiusSmall),
+            Padding = new Thickness(4.5, 0.5, 4.5, 0.5),
+            Margin = new Thickness(CapsuleIconGap, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            SnapsToDevicePixels = true,
+            Child = capsuleTagText
+        };
+        _capsuleTagText = capsuleTagText;
+        _capsuleTagBadge = capsuleTagBadge;
+        leftStack.Children.Add(capsuleTagBadge);
 
         _capsuleLabelText = new TextBlock
         {
@@ -338,8 +457,16 @@ public sealed partial class PaperWindow
 
         leftArea.Child = leftStack;
 
-        leftArea.MouseEnter += (_, _) => leftArea.Background = HoverBrush;
-        leftArea.MouseLeave += (_, _) => leftArea.Background = Brushes.Transparent;
+        leftArea.MouseEnter += (_, _) =>
+        {
+            leftArea.Background = HoverBrush;
+            SetNormalCapsuleHovered(true);
+        };
+        leftArea.MouseLeave += (_, _) =>
+        {
+            leftArea.Background = Brushes.Transparent;
+            SetNormalCapsuleHovered(_capsuleCloseArea?.IsMouseOver == true);
+        };
 
         leftArea.PreviewMouseLeftButtonDown += (s, e) =>
         {
@@ -415,24 +542,21 @@ public sealed partial class PaperWindow
             }
         };
 
-        leftArea.ContextMenu = BuildPaperContextMenu();
+        AttachLazyPaperContextMenu(leftArea, forDeepCapsuleSlot: false);
         _capsuleLeftArea = leftArea;
 
         Grid.SetColumn(leftArea, 0);
         _capsuleShell.Children.Add(leftArea);
 
         var closeGlyphOffset = new TranslateTransform(0, 0);
-        var closeGlyph = new TextBlock
-        {
-            Text = "×",
-            Foreground = WeakTextBrush,
-            FontFamily = AppTypography.SymbolFontFamily,
-            FontSize = AppTypography.Scale(18),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            RenderTransform = closeGlyphOffset
-        };
-        _capsuleCloseGlyph = closeGlyph;
+        var closeGlyph = PaperIcons.Create(
+            PaperIconGlyph.CloseCross,
+            Math.Max(10.5, CapsuleIconFontSizeForCurrentPaper() - 1.5),
+            WeakTextBrush);
+        closeGlyph.HorizontalAlignment = HorizontalAlignment.Center;
+        closeGlyph.VerticalAlignment = VerticalAlignment.Center;
+        closeGlyph.RenderTransform = closeGlyphOffset;
+        _capsuleCloseIconView = closeGlyph;
         _capsuleCloseGlyphOffset = closeGlyphOffset;
 
         var capsuleClose = new Border
@@ -447,18 +571,21 @@ public sealed partial class PaperWindow
             Child = closeGlyph
         };
         _capsuleCloseArea = capsuleClose;
+        AttachLazyPaperContextMenu(capsuleClose, forDeepCapsuleSlot: false);
         UpdateCapsuleClosePlacement();
         capsuleClose.MouseEnter += (_, _) =>
         {
             leftArea.Background = Brushes.Transparent;
             capsuleClose.Background = HoverBrush;
-            closeGlyph.Foreground = TextBrush;
+            PaperIcons.SetBrush(closeGlyph, TextBrush);
+            SetNormalCapsuleHovered(true);
         };
         capsuleClose.MouseLeave += (_, _) =>
         {
             capsuleClose.Background = Brushes.Transparent;
-            closeGlyph.Foreground = WeakTextBrush;
+            PaperIcons.SetBrush(closeGlyph, WeakTextBrush);
             capsuleClose.Opacity = 1.0;
+            SetNormalCapsuleHovered(leftArea.IsMouseOver);
         };
         capsuleClose.MouseLeftButtonDown += (_, e) =>
         {
@@ -505,7 +632,7 @@ public sealed partial class PaperWindow
             return;
         }
         EnsureShellBuilt();
-        animate = animate && _controller.State.EnableAnimations;
+        animate = animate && AnimationHelper.IsEnabled;
 
         if (collapsed && !CanDisplayAsCapsule())
         {
@@ -575,6 +702,17 @@ public sealed partial class PaperWindow
         {
             var wasMaximized = WindowState == WindowState.Maximized;
             var wasSnapped = _isSnappedPresentation;
+            if (saveGeometry &&
+                usesDeepCapsuleMode &&
+                _controller.State.RememberDeepCapsuleExpandedPosition &&
+                CanDisplayAsCapsule() &&
+                !interruptedVisualWidth.HasValue &&
+                IsVisible &&
+                WindowState != WindowState.Minimized &&
+                !wasMaximized)
+            {
+                _controller.UpdateDeepCapsuleExpandedGeometry(_paper, this);
+            }
             // Reversing an expansion before its restore completes must retain the original
             // maximized intent, including a restore deferred while another app has focus.
             _collapsedFromMaximized |= wasMaximized;
@@ -696,7 +834,17 @@ public sealed partial class PaperWindow
             }
             if (arrangeDeepCapsulesAfterExpand)
             {
-                _controller.ArrangeDeepCapsules(animate: true);
+                if (keepDeepCapsuleSlotReservation && HasDeepCapsuleSlotPlacement)
+                {
+                    RequestEdgeCapsulePresentation(
+                        animate,
+                        EdgeCapsuleTransitionReason.State,
+                        EdgeCapsuleLayout.HorizontalResizeMilliseconds);
+                }
+                else
+                {
+                    _controller.ArrangeDeepCapsules(animate: true);
+                }
             }
         }
         else
@@ -761,14 +909,19 @@ public sealed partial class PaperWindow
                 Height = expandedHeight;
             }
 
-            var easeOut = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut };
+            var easeOut = AnimationHelper.PrimaryEase;
+            var collapseFadeMs = AnimationHelper.ScaleDurationMs(CollapseShellFadeMilliseconds, 30);
+            var collapseResizeMs = AnimationHelper.ScaleDurationMs(CollapseResizeMilliseconds, 55);
+            var expandCapsuleFadeMs = AnimationHelper.ScaleDurationMs(ExpandCapsuleFadeOutMilliseconds, 30);
+            var expandShellFadeMs = AnimationHelper.ScaleDurationMs(ExpandShellFadeInMilliseconds, 50);
+            var expandTotalMs = AnimationHelper.ScaleDurationMs(ExpandAnimationMilliseconds, 70);
 
             var progressAnim = new System.Windows.Media.Animation.DoubleAnimation
             {
                 From = 0.0,
                 To = 1.0,
-                Duration = TimeSpan.FromMilliseconds(collapsed ? CollapseResizeMilliseconds : ExpandAnimationMilliseconds),
-                BeginTime = collapsed ? TimeSpan.FromMilliseconds(CollapseShellFadeMilliseconds) : TimeSpan.Zero,
+                Duration = TimeSpan.FromMilliseconds(collapsed ? collapseResizeMs : expandTotalMs),
+                BeginTime = collapsed ? TimeSpan.FromMilliseconds(collapseFadeMs) : TimeSpan.Zero,
                 EasingFunction = easeOut
             };
 
@@ -781,8 +934,8 @@ public sealed partial class PaperWindow
                 {
                     From = 1.0,
                     To = 0.0,
-                    Duration = TimeSpan.FromMilliseconds(CollapseShellFadeMilliseconds),
-                    EasingFunction = easeOut
+                    Duration = TimeSpan.FromMilliseconds(collapseFadeMs),
+                    EasingFunction = AnimationHelper.SmoothEase
                 };
                 _shell.BeginAnimation(UIElement.OpacityProperty, fadeOutShell);
 
@@ -790,9 +943,9 @@ public sealed partial class PaperWindow
                 {
                     From = 0.0,
                     To = 1.0,
-                    Duration = TimeSpan.FromMilliseconds(CollapseResizeMilliseconds),
-                    BeginTime = TimeSpan.FromMilliseconds(CollapseShellFadeMilliseconds),
-                    EasingFunction = easeOut
+                    Duration = TimeSpan.FromMilliseconds(collapseResizeMs),
+                    BeginTime = TimeSpan.FromMilliseconds(collapseFadeMs),
+                    EasingFunction = AnimationHelper.SmoothEase
                 };
                 _capsuleShell.BeginAnimation(UIElement.OpacityProperty, fadeInCapsule);
             }
@@ -806,8 +959,8 @@ public sealed partial class PaperWindow
                 {
                     From = 1.0,
                     To = 0.0,
-                    Duration = TimeSpan.FromMilliseconds(ExpandCapsuleFadeOutMilliseconds),
-                    EasingFunction = easeOut
+                    Duration = TimeSpan.FromMilliseconds(expandCapsuleFadeMs),
+                    EasingFunction = AnimationHelper.SmoothEase
                 };
                 _capsuleShell.BeginAnimation(UIElement.OpacityProperty, fadeOutCapsule);
 
@@ -815,9 +968,9 @@ public sealed partial class PaperWindow
                 {
                     From = 0.0,
                     To = 1.0,
-                    Duration = TimeSpan.FromMilliseconds(ExpandShellFadeInMilliseconds),
-                    BeginTime = TimeSpan.FromMilliseconds(ExpandCapsuleFadeOutMilliseconds),
-                    EasingFunction = easeOut
+                    Duration = TimeSpan.FromMilliseconds(expandShellFadeMs),
+                    BeginTime = TimeSpan.FromMilliseconds(expandCapsuleFadeMs),
+                    EasingFunction = AnimationHelper.SmoothEase
                 };
                 _shell.BeginAnimation(UIElement.OpacityProperty, fadeInShell);
             }
@@ -984,6 +1137,14 @@ public sealed partial class PaperWindow
     {
         if (!IsCurrentExpandInteraction(transitionGeneration))
         {
+            return false;
+        }
+
+        if (_controller.ShouldGuardWindowActivationForFullscreen(this))
+        {
+            SyncFullscreenActivationPolicy();
+            RefreshEffectiveTopmost();
+            WindowNative.BringToFrontNoActivate(this);
             return false;
         }
 

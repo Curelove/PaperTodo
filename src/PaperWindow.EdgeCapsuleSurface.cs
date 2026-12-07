@@ -445,10 +445,12 @@ public sealed partial class PaperWindow
 
         var needsRestore =
             !IsVisible ||
+            Opacity < 0.999 ||
             IsPaperFormTransitioning ||
             Width <= DesiredCapsuleWindowWidth + 8 ||
             Height <= PaperLayoutDefaults.CapsuleHeight + 8 ||
             _shell.Visibility != Visibility.Visible ||
+            _shell.Opacity < 0.999 ||
             _capsuleShell.Visibility == Visibility.Visible;
         if (!needsRestore)
         {
@@ -457,6 +459,7 @@ public sealed partial class PaperWindow
 
         _collapseTransitionGeneration++;
         BeginAnimation(TransitionProgressProperty, null);
+        BeginAnimation(OpacityProperty, null);
         _shell.BeginAnimation(UIElement.OpacityProperty, null);
         _capsuleShell.BeginAnimation(UIElement.OpacityProperty, null);
         ResetTransitionVisuals();
@@ -503,9 +506,9 @@ public sealed partial class PaperWindow
             }
         });
 
+        Opacity = 1.0;
         if (!IsVisible)
         {
-            Opacity = 1.0;
             Show();
         }
 

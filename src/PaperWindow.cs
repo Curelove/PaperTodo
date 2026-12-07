@@ -66,6 +66,8 @@ public sealed partial class PaperWindow : Window
     private Grid? _topBar;
     private Grid? _topBarTitleArea;
     private Border? _topBarTitleHost;
+    private Border? _topBarTagButton;
+    private TextBlock? _topBarTagText;
     private StackPanel? _topBarButtonsHost;
     private StackPanel? _topBarActionButtonsHost;
     private TextBlock? _titleText;
@@ -73,6 +75,8 @@ public sealed partial class PaperWindow : Window
     private TextBlock? _textZoomIndicator;
     private UIElement? _noteBodyElement;
     private Border? _capsuleLeftArea;
+    private Border? _capsuleTagBadge;
+    private TextBlock? _capsuleTagText;
     private Border? _activeDropRow;
     private Border? _dropIndicatorLine;
     private Border? _appendArea;
@@ -109,8 +113,15 @@ public sealed partial class PaperWindow : Window
     private IntPtr _deepCapsuleFloatingFullscreenAvoidanceWindow;
     private DeepCapsuleContextMenuSession _deepCapsuleContextMenuSession = null!;
     private Border? _capsuleCloseArea;
-    private TextBlock? _capsuleIconText;
-    private TextBlock? _capsuleCloseGlyph;
+    private Viewbox? _capsuleIconView;
+    private Viewbox? _capsuleCloseIconView;
+    private System.Windows.Shapes.Rectangle? _capsuleDashedBorder;
+    private Border? _paperTopRim;
+    private bool _lastOnFullscreenMonitor;
+    private bool _liveIsEmpty;
+    private bool _isNormalCapsuleHovered;
+    private int _paperContextMenuRevision = 1;
+    private ContextMenu? _deepCapsuleSlotContextMenu;
     private TranslateTransform? _capsuleCloseGlyphOffset;
     private TextBlock _capsuleLabelText = null!;
     private bool _suppressGeometrySave;
@@ -170,10 +181,16 @@ public sealed partial class PaperWindow : Window
     private const double CapsuleRightPadding = 6;
     private double CapsuleIconFontSize => AppTypography.Scale(13);
     private double CapsuleLabelFontSize => VisualTextSizes.FontSize(12, _controller.State.CapsuleTextSize);
+    private double CapsuleTagFontSize => Math.Max(9.5, Math.Round(CapsuleLabelFontSize - 1.5, 1));
     private FontFamily CapsuleLabelFontFamily =>
         AppTypography.FontFamilyFor(content: false, bold: _controller.State.CapsuleTextBold);
     private FontWeight CapsuleLabelFontWeight =>
         AppTypography.FontWeightFor(_controller.State.CapsuleTextBold);
+    private static Brush CapsuleTagBgBrush => Theme.Tint((byte)(Theme.IsDark ? 52 : 32));
+    private static Brush CapsuleTagHoverBgBrush => Theme.Tint((byte)(Theme.IsDark ? 72 : 48));
+    private static Brush CapsuleTagBorderBrush => Theme.Tint((byte)(Theme.IsDark ? 128 : 92));
+    private static Brush EmptyTagBgBrush => Theme.Tint((byte)(Theme.IsDark ? 20 : 12));
+    private static Brush EmptyTagBorderBrush => Theme.Tint((byte)(Theme.IsDark ? 48 : 34));
     private double TitleFontSize => VisualTextSizes.FontSize(12, _controller.State.TitleTextSize);
     private FontFamily TitleFontFamily =>
         AppTypography.FontFamilyForTitle(_controller.State.TitleTextBold);
@@ -245,6 +262,14 @@ public sealed partial class PaperWindow : Window
 
     private void ClearCapsuleInteractionKeyboardFocus()
     {
+        var focusHandle = WindowNative.KeyboardFocusWindow;
+        if (focusHandle != IntPtr.Zero &&
+            focusHandle == WindowNative.ForegroundWindow &&
+            _controller.IsActiveExpandedPaperWindowHandle(focusHandle))
+        {
+            return;
+        }
+
         WindowNative.ClearCurrentThreadKeyboardFocus();
     }
 
@@ -340,6 +365,42 @@ public sealed partial class PaperWindow : Window
 
     private static readonly ControlTemplate SharedContextMenuTemplate = BuildContextMenuTemplate();
     private static readonly Style SharedCompactMenuItemStyle = BuildCompactMenuItemStyle();
+    private static readonly DoubleCollection NormalCapsuleDashedPattern = CreateFrozenNormalCapsuleDashPattern();
+    private static readonly DropShadowEffect ExpandedChromeShadow = CreateFrozenPaperChromeShadow(blurRadius: 14, opacity: 0.22, shadowDepth: 2);
+    private static readonly DropShadowEffect TransitionChromeShadow = CreateFrozenPaperChromeShadow(blurRadius: 6, opacity: 0.16, shadowDepth: 1.5);
+    private static readonly DropShadowEffect CapsuleChromeShadow = CreateFrozenPaperChromeShadow(blurRadius: 8, opacity: 0.12, shadowDepth: 1);
+    private static readonly DropShadowEffect EmptyCapsuleChromeShadow = CreateFrozenPaperChromeShadow(blurRadius: 5, opacity: 0.04, shadowDepth: 0.5);
+    private static readonly BitmapCache FormTransitionBitmapCache = CreateFrozenTransitionBitmapCache();
+
+    private static DoubleCollection CreateFrozenNormalCapsuleDashPattern()
+    {
+        var dashes = new DoubleCollection { 3.4, 2.4 };
+        dashes.Freeze();
+        return dashes;
+    }
+
+    private static DropShadowEffect CreateFrozenPaperChromeShadow(double blurRadius, double opacity, double shadowDepth)
+    {
+        var effect = new DropShadowEffect
+        {
+            BlurRadius = blurRadius,
+            ShadowDepth = shadowDepth,
+            Opacity = opacity
+        };
+        effect.Freeze();
+        return effect;
+    }
+
+    private static BitmapCache CreateFrozenTransitionBitmapCache()
+    {
+        var cache = new BitmapCache
+        {
+            RenderAtScale = 1.0,
+            SnapsToDevicePixels = false
+        };
+        cache.Freeze();
+        return cache;
+    }
     private Style? _todoCheckBoxStyle;
     private double _todoCheckBoxStyleScale = double.NaN;
 
@@ -370,21 +431,63 @@ public sealed partial class PaperWindow : Window
         style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
         style.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 0.0));
 
+        var root = new FrameworkElementFactory(typeof(Grid));
+
         var border = new FrameworkElementFactory(typeof(Border));
         border.Name = "Bd";
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(RadiusControl));
         border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
         border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
 
+        var contentPanel = new FrameworkElementFactory(typeof(DockPanel));
+        contentPanel.SetValue(DockPanel.LastChildFillProperty, true);
+
+        var arrow = new FrameworkElementFactory(typeof(TextBlock));
+        arrow.Name = "SubmenuArrow";
+        arrow.SetValue(TextBlock.TextProperty, "›");
+        arrow.SetValue(TextBlock.MarginProperty, new Thickness(10, 0, 0, 0));
+        arrow.SetValue(TextBlock.ForegroundProperty, new DynamicResourceExtension("WeakTextBrushKey"));
+        arrow.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        arrow.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+        arrow.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        arrow.SetValue(DockPanel.DockProperty, Dock.Right);
+        contentPanel.AppendChild(arrow);
+
         var content = new FrameworkElementFactory(typeof(ContentPresenter));
         content.SetValue(ContentPresenter.ContentSourceProperty, "Header");
         content.SetValue(ContentPresenter.RecognizesAccessKeyProperty, true);
         content.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        border.AppendChild(content);
+        contentPanel.AppendChild(content);
+
+        border.AppendChild(contentPanel);
+        root.AppendChild(border);
+
+        var popup = new FrameworkElementFactory(typeof(Popup));
+        popup.Name = "PART_Popup";
+        popup.SetValue(Popup.AllowsTransparencyProperty, true);
+        popup.SetValue(Popup.FocusableProperty, false);
+        popup.SetValue(Popup.PlacementProperty, PlacementMode.Right);
+        popup.SetValue(Popup.PopupAnimationProperty, PopupAnimation.Fade);
+        popup.SetBinding(Popup.IsOpenProperty, new System.Windows.Data.Binding("IsSubmenuOpen") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        popup.SetBinding(Popup.PlacementTargetProperty, new System.Windows.Data.Binding { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+
+        var popupBorder = new FrameworkElementFactory(typeof(Border));
+        popupBorder.SetValue(Border.BackgroundProperty, new DynamicResourceExtension("PaperBrushKey"));
+        popupBorder.SetValue(Border.BorderBrushProperty, new DynamicResourceExtension("PaperBorderBrushKey"));
+        popupBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        popupBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
+        popupBorder.SetValue(Border.PaddingProperty, new Thickness(4));
+        popupBorder.SetValue(FrameworkElement.MinWidthProperty, 176.0);
+
+        var popupItems = new FrameworkElementFactory(typeof(ItemsPresenter));
+        popupItems.SetValue(KeyboardNavigation.DirectionalNavigationProperty, KeyboardNavigationMode.Cycle);
+        popupBorder.AppendChild(popupItems);
+        popup.AppendChild(popupBorder);
+        root.AppendChild(popup);
 
         var template = new ControlTemplate(typeof(MenuItem))
         {
-            VisualTree = border
+            VisualTree = root
         };
 
         var hover = new Trigger
@@ -401,8 +504,16 @@ public sealed partial class PaperWindow : Window
         };
         disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.72));
 
+        var hasItems = new Trigger
+        {
+            Property = ItemsControl.HasItemsProperty,
+            Value = true
+        };
+        hasItems.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "SubmenuArrow"));
+
         template.Triggers.Add(hover);
         template.Triggers.Add(disabled);
+        template.Triggers.Add(hasItems);
 
         style.Setters.Add(new Setter(Control.TemplateProperty, template));
         return style;
@@ -564,6 +675,7 @@ public sealed partial class PaperWindow : Window
             IsPointInsideDeepCapsuleOwnerSurface,
             OnDeepCapsuleContextMenuOpenChanged);
         InitializePaperPresentationState();
+        _liveIsEmpty = _controller.IsPaperEmpty(_paper);
 
         ConfigureWindow();
         if (deferShellConstruction)
@@ -616,9 +728,11 @@ public sealed partial class PaperWindow : Window
         LostMouseCapture += OnLostMouseCapture;
         PreviewKeyDown += OnWindowPreviewKeyDown;
         PreviewKeyUp += OnWindowPreviewKeyUp;
+        InputMethod.SetIsInputMethodSuspended(this, true);
         SourceInitialized += (_, _) =>
         {
             ApplySystemVisibility(reapplyTaskbarShellState: true);
+            SyncFullscreenActivationPolicy();
             if (PresentationSource.FromVisual(this) is HwndSource source)
             {
                 source.AddHook(OnWindowMessage);
@@ -639,10 +753,11 @@ public sealed partial class PaperWindow : Window
         {
             PreviewMouseLeftButtonDown += (s, e) =>
             {
-                if (_noteBox != null && _noteBox.IsFocused)
+                if (_noteBox != null && (_noteBox.IsFocused || _noteBox.IsKeyboardFocusWithin))
                 {
                     var clicked = e.OriginalSource as DependencyObject;
-                    if (!IsDescendantOf(clicked, _noteBox))
+                    if (!IsDescendantOf(clicked, _noteBox) &&
+                        (_noteSearchHost == null || !IsDescendantOf(clicked, _noteSearchHost)))
                     {
                         ExitNoteEditor();
                     }
@@ -667,10 +782,117 @@ public sealed partial class PaperWindow : Window
     private void HandleWindowGeometryChanged()
     {
         SaveGeometryIfAllowed();
-        if (_mainWindowFullscreenAvoidanceWindow != _controller.FullscreenAvoidanceWindowFor(this))
+        var onFullscreenMonitor = _controller.IsWindowOnFullscreenMonitor(this);
+        var monitorFullscreenChanged = _lastOnFullscreenMonitor != onFullscreenMonitor;
+        if (monitorFullscreenChanged)
+        {
+            if (!onFullscreenMonitor && _controller.IsFullscreenTypingWindow(this))
+            {
+                _controller.ExitFullscreenTypingSession(this);
+            }
+            else
+            {
+                SyncFullscreenActivationPolicy();
+            }
+        }
+
+        if (_mainWindowFullscreenAvoidanceWindow != _controller.FullscreenAvoidanceWindowFor(this) ||
+            monitorFullscreenChanged)
         {
             RefreshEffectiveTopmost();
         }
+    }
+
+    internal void SyncFullscreenActivationPolicy()
+    {
+        if (IsClosed)
+        {
+            return;
+        }
+
+        var preventActivate = _controller.ShouldGuardWindowActivationForFullscreen(this) &&
+            !_controller.IsFullscreenTypingWindow(this);
+        WindowNative.SetNoActivateStyle(this, preventActivate);
+    }
+
+    private bool HasActiveTextInputFocus()
+    {
+        if (_isEditingTitle && _titleEditBox?.IsKeyboardFocusWithin == true)
+        {
+            return true;
+        }
+
+        if (_isNoteSearchOpen && _noteSearchInputBox?.IsKeyboardFocusWithin == true)
+        {
+            return true;
+        }
+
+        if (_paper.Type == PaperTypes.Note &&
+            _noteBox is { IsPreviewMode: false, IsKeyboardFocusWithin: true })
+        {
+            return true;
+        }
+
+        if (_paper.Type == PaperTypes.Todo)
+        {
+            foreach (var editor in _todoEditors.Values)
+            {
+                if (editor.IsKeyboardFocusWithin)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsCursorOverEditableTextInput()
+    {
+        if (_paper.IsCollapsed)
+        {
+            return false;
+        }
+
+        var over = Mouse.DirectlyOver as DependencyObject;
+        if (over == null)
+        {
+            return false;
+        }
+
+        if (_isEditingTitle && _titleEditBox != null && IsDescendantOf(over, _titleEditBox))
+        {
+            return true;
+        }
+
+        if (_noteSearchInputBox != null && IsDescendantOf(over, _noteSearchInputBox))
+        {
+            return true;
+        }
+
+        if (_appendArea != null && IsDescendantOf(over, _appendArea) && _todoDrag == null)
+        {
+            return true;
+        }
+
+        if (_noteBox != null &&
+            IsDescendantOf(over, _noteBox) &&
+            !IsScrollBarInteractionSource(over, _noteBox))
+        {
+            return true;
+        }
+
+        var current = over;
+        while (current != null)
+        {
+            if (current is TodoTextBox)
+            {
+                return true;
+            }
+            current = GetSafeParent(current);
+        }
+
+        return false;
     }
 
     public void CloseForReal(bool saveBeforeClose = true)
@@ -724,7 +946,7 @@ public sealed partial class PaperWindow : Window
     public void UpdateTaskbarVisibility(bool reapplyShellState = false)
     {
         var shouldShow = ShouldShowInTaskbar();
-        if (reapplyShellState && !shouldShow && !ShowInTaskbar)
+        if (reapplyShellState && !shouldShow && !ShowInTaskbar && !_controller.HasAnyFullscreenMonitor)
         {
             ShowInTaskbar = true;
         }
@@ -837,6 +1059,21 @@ public sealed partial class PaperWindow : Window
 
     private IntPtr OnWindowMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WmMouseActivate &&
+            _controller.ShouldGuardWindowActivationForFullscreen(this))
+        {
+            if (_controller.IsFullscreenTypingWindow(this) || IsCursorOverEditableTextInput())
+            {
+                _controller.EnterFullscreenTypingSession(this);
+            }
+            else
+            {
+                WindowNative.SetNoActivateStyle(this, noActivate: true);
+                handled = true;
+                return new IntPtr(MaNoActivate);
+            }
+        }
+
         // Note preview may have no WPF keyboard-focus target; use the existing HWND hook too.
         if (!handled && TryHandleWindowCloseKey(msg, wParam, lParam))
         {
@@ -854,6 +1091,19 @@ public sealed partial class PaperWindow : Window
         {
             handled = true;
             return new IntPtr(resizeHitTest);
+        }
+
+        if ((msg == 0x0007 || (msg == 0x0281 && wParam != IntPtr.Zero) || msg == 0x010D) &&
+            _paper.Type == PaperTypes.Note &&
+            _noteBox is { IsPreviewMode: false } activeNoteBox)
+        {
+            activeNoteBox.EnsureImeReady();
+        }
+
+        if (!handled && TryHandleNoteSearchWindowKey(msg, wParam, lParam))
+        {
+            handled = true;
+            return IntPtr.Zero;
         }
 
         // PreviewKeyDown needs a WPF keyboard-focus target. Note preview deliberately
@@ -1008,10 +1258,16 @@ public sealed partial class PaperWindow : Window
         // margin, square corners). Works for Normal-state tiles (half/quarter) and Maximized.
         if (snappedExpanded)
         {
+            if (_capsuleDashedBorder != null)
+            {
+                _capsuleDashedBorder.Visibility = Visibility.Collapsed;
+            }
             _paperChrome.Effect = null;
             _paperChrome.BeginAnimation(Border.MarginProperty, null);
             _paperChrome.Margin = new Thickness(0);
+            _paperChrome.BorderThickness = new Thickness(1);
             _paperChrome.CornerRadius = new CornerRadius(0);
+            RestorePaperChromeThemeReferences();
             return;
         }
 
@@ -1021,9 +1277,59 @@ public sealed partial class PaperWindow : Window
         _paperChrome.BeginAnimation(Border.MarginProperty, null);
         _paperChrome.Margin = new Thickness(WindowChromeMargin);
         _paperChrome.CornerRadius = targetCorner;
-        _paperChrome.Effect = isCapsule
-            ? CreatePaperChromeShadow(blurRadius: 8, opacity: 0.12, shadowDepth: 1)
-            : CreatePaperChromeShadow();
+
+        if (isCapsule && !IsPaperFormTransitioning)
+        {
+            var emptyMode = EffectiveEmptyCapsuleVisualMode();
+            if (emptyMode == EmptyCapsuleVisualModes.Mist)
+            {
+                if (_capsuleDashedBorder != null)
+                {
+                    _capsuleDashedBorder.Visibility = Visibility.Collapsed;
+                }
+                _paperChrome.BorderThickness = new Thickness(1);
+                if (_isNormalCapsuleHovered)
+                {
+                    RestorePaperChromeThemeReferences();
+                    _paperChrome.Effect = CapsuleChromeShadow;
+                }
+                else
+                {
+                    _paperChrome.Background = Theme.EmptyCapsuleMistPaperBrush;
+                    _paperChrome.BorderBrush = Theme.EmptyCapsuleMistBorderBrush;
+                    _paperChrome.Effect = EmptyCapsuleChromeShadow;
+                }
+                return;
+            }
+
+            if (emptyMode == EmptyCapsuleVisualModes.Dashed)
+            {
+                _paperChrome.BorderThickness = new Thickness(0);
+                _paperChrome.BorderBrush = Brushes.Transparent;
+                _paperChrome.Background = _isNormalCapsuleHovered
+                    ? PaperBrush
+                    : Theme.EmptyCapsuleDashedPaperBrush;
+                _paperChrome.Effect = EmptyCapsuleChromeShadow;
+                if (_capsuleDashedBorder != null)
+                {
+                    _capsuleDashedBorder.Stroke = Theme.EmptyCapsuleDashedBorderBrush;
+                    _capsuleDashedBorder.Visibility = Visibility.Visible;
+                }
+                return;
+            }
+        }
+
+        if (_capsuleDashedBorder != null)
+        {
+            _capsuleDashedBorder.Visibility = Visibility.Collapsed;
+        }
+        _paperChrome.BorderThickness = new Thickness(1);
+        RestorePaperChromeThemeReferences();
+        _paperChrome.Effect = IsPaperFormTransitioning
+            ? TransitionChromeShadow
+            : isCapsule
+                ? CapsuleChromeShadow
+                : ExpandedChromeShadow;
     }
 
     private bool LooksSnappedNow()
@@ -1398,6 +1704,7 @@ public sealed partial class PaperWindow : Window
     {
         Resources["PaperBrushKey"] = PaperBrush;
         Resources["PaperBorderBrushKey"] = PaperBorderBrush;
+        Resources["PaperRimBrushKey"] = Theme.PaperRimBrush;
         Resources["TextBrushKey"] = TextBrush;
         Resources["WeakTextBrushKey"] = WeakTextBrush;
         Resources["HoverBrushKey"] = HoverBrush;
@@ -1429,15 +1736,16 @@ public sealed partial class PaperWindow : Window
         InitializeThemeResources();
         RefreshThemedContextMenus();
 
-        var canAnimateTheme = _controller.State.EnableAnimations &&
+        var canAnimateTheme = AnimationHelper.IsEnabled &&
             _paperChrome != null &&
+            !_paper.IsCollapsed &&
             oldPaperColor.HasValue &&
             oldBorderColor.HasValue &&
             TryGetSolidColor(Resources["PaperBrushKey"] as Brush, out var newPaperColor) &&
             TryGetSolidColor(Resources["PaperBorderBrushKey"] as Brush, out var newBorderColor);
 
         // 主题动画只能使用临时本地画刷；完成后必须恢复动态资源绑定。
-        if (_controller.State.EnableAnimations && _paperChrome != null)
+        if (AnimationHelper.IsEnabled && _paperChrome != null)
         {
             if (canAnimateTheme)
             {
@@ -1480,10 +1788,15 @@ public sealed partial class PaperWindow : Window
         RefreshPaperIconButton();
         RefreshNoteLinkButton();
         UpdateTextZoom();
+        if (_paper.IsCollapsed && _paperChrome != null)
+        {
+            ApplyPaperChromePresentation();
+        }
         UpdateDeepCapsuleSlotHostTheme();
 
         if (_paper.Type == PaperTypes.Note)
         {
+            UpdateNoteSearchTheme();
             if (_noteBox != null)
             {
                 _noteBox.RefreshVisualStyle();
@@ -1524,36 +1837,43 @@ public sealed partial class PaperWindow : Window
             _topBar.Height = TitleBarHeight;
         }
 
-        if (_openMarkdownButton != null)
+        if (_openMarkdownButton?.Content is Viewbox openMdIcon)
         {
-            _openMarkdownButton.FontFamily = AppTypography.UiFontFamily;
-            _openMarkdownButton.FontSize = AppTypography.Scale(10.5);
-            _openMarkdownButton.Padding = new Thickness(0, AppTypography.Scale(1.4), 0, 0);
+            var sz = AppTypography.Scale(13);
+            openMdIcon.Width = sz;
+            openMdIcon.Height = sz;
         }
 
-        if (_linkNoteButton != null)
+        if (_linkNoteButton?.Content is Viewbox linkIcon)
         {
-            _linkNoteButton.FontSize = AppTypography.Scale(13);
+            var sz = AppTypography.Scale(13.5);
+            linkIcon.Width = sz;
+            linkIcon.Height = sz;
         }
 
-        if (_newTodoButton != null)
+        if (_newTodoButton?.Content is Viewbox newTodoIcon)
         {
-            _newTodoButton.FontSize = AppTypography.Scale(13);
+            var sz = AppTypography.Scale(13.5);
+            newTodoIcon.Width = sz;
+            newTodoIcon.Height = sz;
         }
 
-        if (_newNoteButton != null)
+        if (_newNoteButton?.Content is Viewbox newNoteIcon)
         {
-            _newNoteButton.FontSize = AppTypography.Scale(13);
+            var sz = AppTypography.Scale(13.5);
+            newNoteIcon.Width = sz;
+            newNoteIcon.Height = sz;
         }
 
         if (_closeButton != null)
         {
-            _closeButton.FontSize = AppTypography.Scale(16);
-            _closeButton.Margin = new Thickness(
-                AppTypography.Scale(1),
-                -AppTypography.Scale(0.6),
-                AppTypography.Scale(1),
-                AppTypography.Scale(0.6));
+            if (_closeButton.Content is Viewbox closeIcon)
+            {
+                var sz = AppTypography.Scale(12.5);
+                closeIcon.Width = sz;
+                closeIcon.Height = sz;
+            }
+            _closeButton.Margin = new Thickness(AppTypography.Scale(1), 0, AppTypography.Scale(1), 0);
         }
 
         if (_textZoomIndicator != null)
@@ -1565,16 +1885,18 @@ public sealed partial class PaperWindow : Window
         {
             _noteBox.RefreshTypography();
         }
+        UpdateNoteSearchTypography();
 
         if (_paper.Type == PaperTypes.Todo)
         {
             RebuildTodoRows(CurrentFocusedTodoItemId());
         }
 
-        if (_capsuleIconText != null)
+        if (_capsuleIconView != null)
         {
-            _capsuleIconText.FontFamily = AppTypography.SymbolFontFamily;
-            _capsuleIconText.FontSize = CapsuleIconFontSizeForCurrentPaper();
+            var sz = Math.Max(11.5, CapsuleIconFontSizeForCurrentPaper());
+            _capsuleIconView.Width = sz;
+            _capsuleIconView.Height = sz;
         }
 
         if (_capsuleLabelText != null)
@@ -1584,9 +1906,11 @@ public sealed partial class PaperWindow : Window
             _capsuleLabelText.FontWeight = CapsuleLabelFontWeight;
         }
 
-        if (_capsuleCloseGlyph != null)
+        if (_capsuleCloseIconView != null)
         {
-            _capsuleCloseGlyph.FontSize = AppTypography.Scale(18);
+            var sz = Math.Max(10.5, CapsuleIconFontSizeForCurrentPaper() - 1.5);
+            _capsuleCloseIconView.Width = sz;
+            _capsuleCloseIconView.Height = sz;
         }
 
         _edgeCapsuleHost?.UpdateTypography(
@@ -1647,10 +1971,17 @@ public sealed partial class PaperWindow : Window
 
     private void AnimatePaperChromeBrush(Color from, Color to, Action<SolidColorBrush> assignBrush, Action onComplete)
     {
+        var scaledMs = AnimationHelper.ScaleDurationMs(260, 45);
+        if (scaledMs <= 0)
+        {
+            onComplete();
+            return;
+        }
+
         var transitionBrush = new SolidColorBrush(from);
         assignBrush(transitionBrush);
 
-        var animation = new System.Windows.Media.Animation.ColorAnimation(to, TimeSpan.FromMilliseconds(300))
+        var animation = new System.Windows.Media.Animation.ColorAnimation(to, TimeSpan.FromMilliseconds(scaledMs))
         {
             EasingFunction = AnimationHelper.SmoothEase
         };
@@ -1684,10 +2015,25 @@ public sealed partial class PaperWindow : Window
             CornerRadius = PaperChromeCornerRadiusForState(_paper.IsCollapsed && _controller.State.UseCapsuleMode),
             BorderThickness = new Thickness(1),
             SnapsToDevicePixels = true,
-            Effect = CreatePaperChromeShadow()
+            Effect = ExpandedChromeShadow
         };
         _paperChrome.SetResourceReference(Border.BackgroundProperty, "PaperBrushKey");
         _paperChrome.SetResourceReference(Border.BorderBrushProperty, "PaperBorderBrushKey");
+
+        _capsuleDashedBorder = new System.Windows.Shapes.Rectangle
+        {
+            Margin = new Thickness(WindowChromeMargin),
+            RadiusX = CapsuleChromeCornerRadius,
+            RadiusY = CapsuleChromeCornerRadius,
+            Stroke = Theme.EmptyCapsuleDashedBorderBrush,
+            StrokeThickness = 1.15,
+            StrokeDashArray = NormalCapsuleDashedPattern,
+            StrokeDashCap = PenLineCap.Round,
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed
+        };
+        Panel.SetZIndex(_capsuleDashedBorder, 5);
 
         // Chrome-level drag gesture: when users click the chrome background itself (top margin
         // area in snapped state, or transparent margin in floating state), initiate title bar
@@ -1716,6 +2062,10 @@ public sealed partial class PaperWindow : Window
         _paperChrome.LostMouseCapture += (_, _) => EndTitleBarDragGesture(_paperChrome);
 
         _windowHost.Children.Add(_paperChrome);
+        if (_capsuleDashedBorder != null)
+        {
+            _windowHost.Children.Add(_capsuleDashedBorder);
+        }
 
         _containerGrid.Background = Brushes.Transparent;
         _containerGrid.ClipToBounds = false;
@@ -1727,6 +2077,18 @@ public sealed partial class PaperWindow : Window
         _shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         _shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         _containerGrid.Children.Add(_shell);
+
+        _paperTopRim = new Border
+        {
+            Height = 1,
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(12, 0, 12, 0),
+            IsHitTestVisible = false
+        };
+        _paperTopRim.SetResourceReference(Border.BackgroundProperty, "PaperRimBrushKey");
+        Panel.SetZIndex(_paperTopRim, 500);
+        _containerGrid.Children.Add(_paperTopRim);
 
         BuildTopBar();
         BuildBody();
@@ -1750,7 +2112,7 @@ public sealed partial class PaperWindow : Window
             _capsuleShell.Opacity = 0;
         }
 
-        _paperChrome.ContextMenu = BuildPaperContextMenu();
+        AttachLazyPaperContextMenu(_paperChrome, forDeepCapsuleSlot: false);
         UpdateTextZoom();
         ApplyPaperChromePresentation();
     }
@@ -1892,6 +2254,8 @@ public sealed partial class PaperWindow : Window
             VerticalAlignment = VerticalAlignment.Stretch
         };
         titleArea.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        titleArea.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        titleArea.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         titleArea.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         _paperIconButton = IconButton("", _paper.AlwaysOnTop ? Strings.Get("Unpin") : Strings.Get("Pin"));
@@ -1908,7 +2272,7 @@ public sealed partial class PaperWindow : Window
 
         var titleHost = _topBarTitleHost = new Border
         {
-            Margin = new Thickness(0, 1, 8, 1),
+            Margin = new Thickness(0, 1, 4, 1),
             Padding = new Thickness(4, 0, 5, 0),
             CornerRadius = new CornerRadius(RadiusControl),
             BorderThickness = new Thickness(0, 0, 0, 1),
@@ -2007,6 +2371,53 @@ public sealed partial class PaperWindow : Window
         Grid.SetColumn(titleHost, 1);
         titleArea.Children.Add(titleHost);
 
+        var topBarTagText = _topBarTagText = new TextBlock
+        {
+            FontFamily = AppTypography.UiFontFamily,
+            FontSize = Math.Max(9.5, AppTypography.Scale(10.5)),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        AppTypography.ApplyTextRendering(topBarTagText);
+        var topBarTagButton = _topBarTagButton = new Border
+        {
+            Margin = new Thickness(0, 1, 6, 1),
+            Padding = new Thickness(5, 1, 5, 1),
+            CornerRadius = new CornerRadius(RadiusSmall),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = Cursors.Hand,
+            SnapsToDevicePixels = true,
+            Child = topBarTagText
+        };
+        topBarTagButton.MouseEnter += (_, _) =>
+        {
+            var hasTag = !string.IsNullOrWhiteSpace(_paper.Tag);
+            topBarTagButton.Background = hasTag ? CapsuleTagHoverBgBrush : HoverBrush;
+            topBarTagButton.Opacity = 1.0;
+        };
+        topBarTagButton.MouseLeave += (_, _) => RefreshTopBarTagButton();
+        topBarTagButton.MouseLeftButtonDown += (_, e) =>
+        {
+            if (_isEditingTitle)
+            {
+                CommitTitleEdit();
+            }
+            OpenTopBarTagMenu();
+            e.Handled = true;
+        };
+        topBarTagButton.MouseDown += (_, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Middle && !string.IsNullOrWhiteSpace(_paper.Tag))
+            {
+                _controller.SetPaperTag(_paper, "");
+                e.Handled = true;
+            }
+        };
+
+        Grid.SetColumn(topBarTagButton, 2);
+        titleArea.Children.Add(topBarTagButton);
+
         RefreshPaperTitle();
 
         Grid.SetColumn(titleArea, 0);
@@ -2025,17 +2436,22 @@ public sealed partial class PaperWindow : Window
         };
         buttons.Children.Add(actionButtons);
 
-        _newTodoButton = IconButton("＋✓", Strings.Get("ToolTipNewTodoPaper"));
+        _newTodoButton = IconButton(
+            PaperIcons.Create(PaperIconGlyph.TopNewTodo, AppTypography.Scale(13.5)),
+            Strings.Get("ToolTipNewTodoPaper"));
         _newTodoButton.Click += (_, _) => _controller.CreatePaper(PaperTypes.Todo, show: true, _paper);
 
-        _newNoteButton = IconButton("＋✎", Strings.Get("ToolTipNewNotePaper"));
+        _newNoteButton = IconButton(
+            PaperIcons.Create(PaperIconGlyph.TopNewNote, AppTypography.Scale(13.5)),
+            Strings.Get("ToolTipNewNotePaper"));
         _newNoteButton.Click += (_, _) => _controller.CreatePaper(PaperTypes.Note, show: true, _paper);
 
         if (_paper.Type == PaperTypes.Todo)
         {
-            _linkNoteButton = IconButton("⌖", Strings.Get("ToolTipDragNoteToTodo"));
+            _linkNoteButton = IconButton(
+                PaperIcons.Create(PaperIconGlyph.LinkTargetOff, AppTypography.Scale(13.5)),
+                Strings.Get("ToolTipDragNoteToTodo"));
             _linkNoteButton.Width = 24;
-            _linkNoteButton.FontSize = AppTypography.Scale(13);
             _linkNoteButton.Cursor = Cursors.Cross;
             _linkNoteButton.PreviewMouseLeftButtonDown += (_, e) => BeginNoteLinkMouseGesture(_linkNoteButton, e);
             _linkNoteButton.PreviewMouseMove += (_, e) => UpdateNoteLinkMouseGesture(e);
@@ -2068,9 +2484,10 @@ public sealed partial class PaperWindow : Window
 
         if (_paper.Type == PaperTypes.Note)
         {
-            _linkNoteButton = IconButton("⌖", Strings.Get("ToolTipDragNoteToTodo"));
+            _linkNoteButton = IconButton(
+                PaperIcons.Create(PaperIconGlyph.LinkTargetOff, AppTypography.Scale(13.5)),
+                Strings.Get("ToolTipDragNoteToTodo"));
             _linkNoteButton.Width = 24;
-            _linkNoteButton.FontSize = AppTypography.Scale(13);
             _linkNoteButton.Cursor = Cursors.Cross;
             _linkNoteButton.PreviewMouseLeftButtonDown += (_, e) => BeginNoteLinkMouseGesture(_linkNoteButton, e);
             _linkNoteButton.PreviewMouseMove += (_, e) => UpdateNoteLinkMouseGesture(e);
@@ -2099,21 +2516,18 @@ public sealed partial class PaperWindow : Window
             RefreshNoteLinkButton();
             actionButtons.Children.Add(_linkNoteButton);
 
-            _openMarkdownButton = IconButton(ExternalOpenButtonLabel(), OpenMarkdownEditorToolTip());
-            _openMarkdownButton.FontFamily = AppTypography.UiFontFamily;
-            _openMarkdownButton.FontSize = AppTypography.Scale(10.5);
-            _openMarkdownButton.Padding = new Thickness(0, AppTypography.Scale(1.4), 0, 0);
+            _openMarkdownButton = IconButton(
+                PaperIcons.Create(PaperIconGlyph.ExternalOpen, AppTypography.Scale(13)),
+                OpenMarkdownEditorToolTip());
+            _openMarkdownButton.Width = 25;
             _openMarkdownButton.Click += (_, _) => OpenMarkdownInDefaultEditor();
             actionButtons.Children.Add(_openMarkdownButton);
         }
 
-        _closeButton = IconButton("×", Strings.Get("ToolTipHideThisPaper"));
-        _closeButton.FontSize = AppTypography.Scale(16);
-        _closeButton.Margin = new Thickness(
-            AppTypography.Scale(1),
-            -AppTypography.Scale(0.6),
-            AppTypography.Scale(1),
-            AppTypography.Scale(0.6));
+        _closeButton = IconButton(
+            PaperIcons.Create(PaperIconGlyph.CloseCross, AppTypography.Scale(12.5)),
+            Strings.Get("ToolTipHideThisPaper"));
+        _closeButton.Margin = new Thickness(AppTypography.Scale(1), 0, AppTypography.Scale(1), 0);
         _closeButton.Click += (_, _) =>
         {
             if (CanDisplayAsCapsule())
@@ -2173,10 +2587,16 @@ public sealed partial class PaperWindow : Window
         var isLinked = enabled && _controller.IsNoteLinkedToAnyTodo(_paper);
         _linkNoteButton.Visibility =
             enabled ? Visibility.Visible : Visibility.Collapsed;
-        _linkNoteButton.Content = isLinked ? "⦿" : "⌖";
+        var targetGlyph = isLinked ? PaperIconGlyph.LinkTargetOn : PaperIconGlyph.LinkTargetOff;
+        if (_linkNoteButton.Content is Viewbox existingIcon)
+        {
+            PaperIcons.SetGlyph(existingIcon, targetGlyph);
+        }
+        else
+        {
+            _linkNoteButton.Content = PaperIcons.Create(targetGlyph, AppTypography.Scale(13.5));
+        }
         _linkNoteButton.Cursor = Cursors.Cross;
-        _linkNoteButton.FontWeight =
-            isLinked ? FontWeights.Bold : FontWeights.SemiBold;
         if (isLinked)
         {
             _linkNoteButton.Foreground = Theme.ActiveBrush;
@@ -2227,6 +2647,16 @@ public sealed partial class PaperWindow : Window
                 _topBarTitleHost.Margin.Right;
             var actionButtonsWidth = VisibleTopBarActionButtonsWidth();
             var persistentButtonsWidth = TopBarOuterWidth(_closeButton);
+            var tagButtonWidth = _topBarTagButton != null ? TopBarOuterWidth(_topBarTagButton) : 0;
+
+            var hideTagButton =
+                leftButtonWidth +
+                titleMinimumWidth +
+                tagButtonWidth +
+                TopBarCollisionGap +
+                actionButtonsWidth +
+                persistentButtonsWidth >
+                availableWidth;
 
             var hideRightButtons =
                 leftButtonWidth +
@@ -2249,6 +2679,12 @@ public sealed partial class PaperWindow : Window
                 CommitTitleEdit();
             }
 
+            if (_topBarTagButton != null)
+            {
+                _topBarTagButton.Visibility = hideTagButton
+                    ? Visibility.Collapsed
+                    : Visibility.Visible;
+            }
             _topBarActionButtonsHost.Visibility = hideRightButtons
                 ? Visibility.Collapsed
                 : Visibility.Visible;
@@ -2440,15 +2876,12 @@ public sealed partial class PaperWindow : Window
             IsHitTestVisible = false
         };
 
-        stack.Children.Add(new TextBlock
-        {
-            Text = "✎",
-            Foreground = TextBrush,
-            FontFamily = AppTypography.SymbolFontFamily,
-            FontSize = AppTypography.Scale(13),
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center
-        });
+        var ghostIcon = PaperIcons.Create(
+            PaperIcons.ForCapsuleKind(CurrentCapsuleIconKind()),
+            AppTypography.Scale(13),
+            TextBrush);
+        ghostIcon.VerticalAlignment = VerticalAlignment.Center;
+        stack.Children.Add(ghostIcon);
 
         stack.Children.Add(new TextBlock
         {
@@ -2592,18 +3025,20 @@ public sealed partial class PaperWindow : Window
 
     private void BuildBody()
     {
-        UIElement body = _paper.Type == PaperTypes.Note ? BuildNoteBody() : BuildTodoBody();
-        Grid.SetRow(body, 1);
         if (_paper.Type == PaperTypes.Note)
         {
-            _noteBodyElement = body;
-        }
-        _shell.Children.Add(body);
-
-        if (_paper.Type == PaperTypes.Note)
-        {
+            var noteBody = BuildNoteBody();
+            _noteBodyElement = noteBody;
+            var container = BuildNoteBodyContainer(noteBody);
+            Grid.SetRow(container, 1);
+            _shell.Children.Add(container);
             BuildTextZoomOverlay();
+            return;
         }
+
+        var todoBody = BuildTodoBody();
+        Grid.SetRow(todoBody, 1);
+        _shell.Children.Add(todoBody);
     }
 
     private void BuildTextZoomOverlay()
@@ -2649,15 +3084,64 @@ public sealed partial class PaperWindow : Window
             e.Handled = true;
         };
 
-        Grid.SetRow(zoomHost, 1);
         Panel.SetZIndex(zoomHost, 20);
-        _shell.Children.Add(zoomHost);
+        if (_noteBodySlot != null)
+        {
+            _noteBodySlot.Children.Add(zoomHost);
+        }
+        else
+        {
+            Grid.SetRow(zoomHost, 1);
+            _shell.Children.Add(zoomHost);
+        }
+    }
+
+    private ContextMenu AttachLazyPaperContextMenu(FrameworkElement owner, bool forDeepCapsuleSlot)
+    {
+        var menu = CreateLazyPaperContextMenu(forDeepCapsuleSlot);
+        owner.ContextMenu = menu;
+        owner.ContextMenuOpening += (_, _) =>
+        {
+            if (ReferenceEquals(owner.ContextMenu, menu))
+            {
+                EnsurePaperContextMenuPopulated(menu, forDeepCapsuleSlot);
+            }
+        };
+        return menu;
+    }
+
+    private ContextMenu CreateLazyPaperContextMenu(bool forDeepCapsuleSlot)
+    {
+        var menu = CreateContextMenu();
+        menu.Tag = (forDeepCapsuleSlot, 0);
+        return menu;
+    }
+
+    private void EnsurePaperContextMenuPopulated(ContextMenu menu, bool forDeepCapsuleSlot)
+    {
+        if (menu.Tag is ValueTuple<bool, int> state &&
+            state.Item1 == forDeepCapsuleSlot &&
+            state.Item2 == _paperContextMenuRevision &&
+            menu.Items.Count > 0)
+        {
+            return;
+        }
+
+        menu.Items.Clear();
+        PopulatePaperContextMenuItems(menu, forDeepCapsuleSlot);
+        UpdateContextMenuTheme(menu);
+        menu.Tag = (forDeepCapsuleSlot, _paperContextMenuRevision);
     }
 
     private ContextMenu BuildPaperContextMenu(bool forDeepCapsuleSlot = false)
     {
-        var menu = CreateContextMenu();
+        var menu = CreateLazyPaperContextMenu(forDeepCapsuleSlot);
+        EnsurePaperContextMenuPopulated(menu, forDeepCapsuleSlot);
+        return menu;
+    }
 
+    private void PopulatePaperContextMenuItems(ContextMenu menu, bool forDeepCapsuleSlot = false)
+    {
         menu.Items.Add(MenuHeader(Strings.Get("MenuQuick")));
         menu.Items.Add(MenuItem(Strings.Get("MenuNewTodoPaper"), (_, _) => _controller.CreatePaper(PaperTypes.Todo, show: true, _paper)));
         menu.Items.Add(MenuItem(Strings.Get("MenuNewNotePaper"), (_, _) => _controller.CreatePaper(PaperTypes.Note, show: true, _paper)));
@@ -2672,6 +3156,12 @@ public sealed partial class PaperWindow : Window
         }
         else if (_paper.Type == PaperTypes.Note)
         {
+            if (!_paper.IsCollapsed && !forDeepCapsuleSlot)
+            {
+                menu.Items.Add(MenuItem(
+                    Strings.Get("MenuFindInNote"),
+                    (_, _) => OpenNoteSearch()));
+            }
             // 3.2 has no pluggable paper-body structure. Keep the note action direct.
             menu.Items.Add(MenuItem(
                 OpenMarkdownEditorToolTip(),
@@ -2697,13 +3187,136 @@ public sealed partial class PaperWindow : Window
             }
         }
 
+        AppendPaperTagMenuItems(menu);
+        AppendPaperExportMenuItems(menu);
+
+        menu.Items.Add(MenuSeparator());
         menu.Items.Add(MenuItem(Strings.Get("MenuHide"), (_, _) => _controller.HidePaper(_paper)));
         menu.Items.Add(MenuItem(
             Strings.Get("MenuDelete"),
             (_, _) => DeletePaperFromPaperMenu(),
             isDanger: true));
+    }
 
-        return menu;
+    private void AppendPaperExportMenuItems(ContextMenu menu)
+    {
+        menu.Items.Add(MenuSeparator());
+        var exportMenu = new WpfMenuItem
+        {
+            Header = Strings.Get("MenuExport"),
+            Style = SharedCompactMenuItemStyle
+        };
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportCurrentMd"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.CurrentPaper, PaperExportFormat.Markdown, _paper)));
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportCurrentHtml"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.CurrentPaper, PaperExportFormat.Html, _paper)));
+        exportMenu.Items.Add(MenuSeparator());
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportAllNotesMd"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.AllNotes, PaperExportFormat.Markdown)));
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportAllNotesHtml"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.AllNotes, PaperExportFormat.Html)));
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportAllTodosMd"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.AllTodos, PaperExportFormat.Markdown)));
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportAllTodosHtml"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.AllTodos, PaperExportFormat.Html)));
+        exportMenu.Items.Add(MenuSeparator());
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportAllPapersMd"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.AllPapers, PaperExportFormat.Markdown)));
+        exportMenu.Items.Add(MenuItem(
+            Strings.Get("MenuExportAllPapersHtml"),
+            (_, _) => _controller.ExportPapersInteractive(PaperExportScope.AllPapers, PaperExportFormat.Html)));
+        menu.Items.Add(exportMenu);
+    }
+
+    private void AppendPaperTagMenuItems(ContextMenu menu)
+    {
+        menu.Items.Add(MenuSeparator());
+        var currentTag = PaperTitles.CleanTag(_paper.Tag);
+        menu.Items.Add(MenuHeader(
+            string.IsNullOrEmpty(currentTag)
+                ? Strings.Get("MenuTagSection")
+                : Strings.Format("MenuTagSectionCurrent", currentTag)));
+
+        foreach (var savedTag in _controller.State.SavedPaperTags)
+        {
+            var tagValue = PaperTitles.CleanTag(savedTag);
+            if (string.IsNullOrEmpty(tagValue))
+            {
+                continue;
+            }
+
+            var isCurrent = string.Equals(currentTag, tagValue, StringComparison.Ordinal);
+            var itemHeader = isCurrent ? $"✓ {tagValue}" : tagValue;
+            menu.Items.Add(MenuItem(
+                itemHeader,
+                (_, _) => _controller.SetPaperTag(_paper, isCurrent ? "" : tagValue)));
+        }
+
+        if (!string.IsNullOrEmpty(currentTag))
+        {
+            menu.Items.Add(MenuItem(
+                Strings.Get("MenuClearPaperTag"),
+                (_, _) => _controller.SetPaperTag(_paper, "")));
+        }
+
+        menu.Items.Add(MenuItem(
+            Strings.Get("MenuManagePaperTags"),
+            (_, _) => ShowTagManagerDialog()));
+    }
+
+    private void OpenTopBarTagMenu()
+    {
+        if (_topBarTagButton == null)
+        {
+            return;
+        }
+
+        var menu = CreateContextMenu();
+        var currentTag = PaperTitles.CleanTag(_paper.Tag);
+        menu.Items.Add(MenuHeader(
+            string.IsNullOrEmpty(currentTag)
+                ? Strings.Get("MenuTagSection")
+                : Strings.Format("MenuTagSectionCurrent", currentTag)));
+
+        foreach (var savedTag in _controller.State.SavedPaperTags)
+        {
+            var tagValue = PaperTitles.CleanTag(savedTag);
+            if (string.IsNullOrEmpty(tagValue))
+            {
+                continue;
+            }
+
+            var isCurrent = string.Equals(currentTag, tagValue, StringComparison.Ordinal);
+            var itemHeader = isCurrent ? $"✓ {tagValue}" : tagValue;
+            menu.Items.Add(MenuItem(
+                itemHeader,
+                (_, _) => _controller.SetPaperTag(_paper, isCurrent ? "" : tagValue)));
+        }
+
+        if (!string.IsNullOrEmpty(currentTag))
+        {
+            menu.Items.Add(MenuSeparator());
+            menu.Items.Add(MenuItem(
+                Strings.Get("MenuClearPaperTag"),
+                (_, _) => _controller.SetPaperTag(_paper, "")));
+        }
+
+        menu.Items.Add(MenuSeparator());
+        menu.Items.Add(MenuItem(
+            Strings.Get("MenuManagePaperTags"),
+            (_, _) => ShowTagManagerDialog()));
+
+        menu.PlacementTarget = _topBarTagButton;
+        menu.Placement = PlacementMode.Bottom;
+        BeginPaperContextMenuOpening();
+        menu.IsOpen = true;
     }
 
     private void ToggleTopmost()
@@ -2725,9 +3338,13 @@ public sealed partial class PaperWindow : Window
 
     internal void RefreshEffectiveTopmost()
     {
-        var shouldBeTopmost = _paper.AlwaysOnTop || (_controller.State.UseCapsuleMode && _paper.IsCollapsed);
         var avoidanceWindow = _controller.FullscreenAvoidanceWindowFor(this);
+        var onFullscreenMonitor = _controller.IsWindowOnFullscreenMonitor(this);
         _mainWindowFullscreenAvoidanceWindow = avoidanceWindow;
+        _lastOnFullscreenMonitor = onFullscreenMonitor;
+        var shouldBeTopmost = _paper.AlwaysOnTop ||
+            (_controller.State.UseCapsuleMode && _paper.IsCollapsed) ||
+            (avoidanceWindow == IntPtr.Zero && onFullscreenMonitor);
         var effectiveTopmost = shouldBeTopmost && avoidanceWindow == IntPtr.Zero;
         Topmost = effectiveTopmost;
         if (IsVisible && (shouldBeTopmost || WindowNative.IsTopmost(this)))
@@ -2810,8 +3427,43 @@ public sealed partial class PaperWindow : Window
             _titleEditBox.CaretBrush = TextBrush;
         }
 
+        RefreshTopBarTagButton();
         RefreshCapsuleLabel();
         RefreshPaperContextMenus();
+        UpdateTopBarResponsiveLayout();
+    }
+
+    private void RefreshTopBarTagButton()
+    {
+        if (_topBarTagButton == null || _topBarTagText == null)
+        {
+            return;
+        }
+
+        var tag = PaperTitles.CleanTag(_paper.Tag);
+        var hasTag = !string.IsNullOrEmpty(tag);
+        _topBarTagText.FontFamily = AppTypography.UiFontFamily;
+        _topBarTagText.FontSize = Math.Max(9.5, AppTypography.Scale(10.5));
+        if (hasTag)
+        {
+            _topBarTagText.Text = tag;
+            _topBarTagText.Foreground = TextBrush;
+            _topBarTagText.FontWeight = FontWeights.SemiBold;
+            _topBarTagButton.Background = CapsuleTagBgBrush;
+            _topBarTagButton.BorderBrush = CapsuleTagBorderBrush;
+            _topBarTagButton.Opacity = 1.0;
+            _topBarTagButton.ToolTip = Strings.Format("ToolTipPaperTagActive", tag);
+        }
+        else
+        {
+            _topBarTagText.Text = Strings.Get("TopBarAddTagBadge");
+            _topBarTagText.Foreground = WeakTextBrush;
+            _topBarTagText.FontWeight = FontWeights.Normal;
+            _topBarTagButton.Background = EmptyTagBgBrush;
+            _topBarTagButton.BorderBrush = EmptyTagBorderBrush;
+            _topBarTagButton.Opacity = 0.78;
+            _topBarTagButton.ToolTip = Strings.Get("ToolTipPaperTagEmpty");
+        }
     }
 
     private void BeginTitleEdit()
@@ -2826,6 +3478,11 @@ public sealed partial class PaperWindow : Window
 
         if (_isEditingTitle)
         {
+            _controller.EnterFullscreenTypingSession(this);
+            if (IsVisible && !IsActive)
+            {
+                Activate();
+            }
             _titleEditBox.Focus();
             return;
         }
@@ -2841,6 +3498,11 @@ public sealed partial class PaperWindow : Window
         _titleEditBox.Text = _controller.PaperTitleText(_paper);
         _titleText.Visibility = Visibility.Collapsed;
         _titleEditBox.Visibility = Visibility.Visible;
+        _controller.EnterFullscreenTypingSession(this);
+        if (IsVisible && !IsActive)
+        {
+            Activate();
+        }
         _titleEditBox.Focus();
         _titleEditBox.SelectAll();
     }
@@ -2879,6 +3541,11 @@ public sealed partial class PaperWindow : Window
         else
         {
             RefreshPaperTitle();
+        }
+
+        if (!HasActiveTextInputFocus())
+        {
+            _controller.ExitFullscreenTypingSession(this);
         }
     }
 
@@ -3080,6 +3747,332 @@ public sealed partial class PaperWindow : Window
         return dialog.ShowDialog() == true;
     }
 
+    private void ShowTagManagerDialog()
+    {
+        var canOwnDialog = IsVisible && PresentationSource.FromVisual(this) is HwndSource;
+
+        var dialog = new Window
+        {
+            Title = Strings.Get("TagDialogTitle"),
+            Width = 340,
+            MinWidth = 340,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = canOwnDialog
+                ? WindowStartupLocation.CenterOwner
+                : WindowStartupLocation.CenterScreen,
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            ShowInTaskbar = false,
+            FontFamily = AppTypography.UiFontFamily,
+            Language = AppTypography.Language,
+            Topmost = Topmost || _edgeCapsuleHost?.IsTopmost == true || true
+        };
+        if (canOwnDialog)
+        {
+            dialog.Owner = this;
+        }
+
+        InputMethod.SetIsInputMethodSuspended(dialog, false);
+        AppTypography.ApplyTextRendering(dialog);
+
+        var root = new Border
+        {
+            Margin = new Thickness(12),
+            CornerRadius = new CornerRadius(RadiusShell),
+            BorderBrush = PaperBorderBrush,
+            BorderThickness = new Thickness(1),
+            Background = PaperBrush,
+            Padding = new Thickness(18),
+            Effect = new DropShadowEffect
+            {
+                BlurRadius = 18,
+                ShadowDepth = 2,
+                Opacity = 0.22
+            }
+        };
+
+        var layout = new StackPanel
+        {
+            Orientation = Orientation.Vertical
+        };
+
+        var title = new TextBlock
+        {
+            Text = Strings.Get("TagDialogTitle"),
+            Foreground = TextBrush,
+            FontSize = AppTypography.Scale(15.5),
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        layout.Children.Add(title);
+
+        var subtitle = new TextBlock
+        {
+            Text = Strings.Get("TagDialogSubtitle"),
+            Foreground = WeakTextBrush,
+            FontSize = AppTypography.Scale(12),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        layout.Children.Add(subtitle);
+
+        var inputGrid = new Grid
+        {
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var inputBorder = new Border
+        {
+            CornerRadius = new CornerRadius(RadiusControl),
+            BorderBrush = PaperBorderBrush,
+            BorderThickness = new Thickness(1),
+            Background = Theme.Tint((byte)(Theme.IsDark ? 20 : 12)),
+            Padding = new Thickness(8, 5, 8, 5)
+        };
+
+        var inputLayer = new Grid();
+        var hintText = new TextBlock
+        {
+            Text = Strings.Get("TagDialogInputHint"),
+            Foreground = WeakTextBrush,
+            FontSize = AppTypography.Scale(12.5),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+            Opacity = 0.72
+        };
+
+        var tagInputBox = new TextBox
+        {
+            BorderThickness = new Thickness(0),
+            Background = Brushes.Transparent,
+            Foreground = TextBrush,
+            CaretBrush = TextBrush,
+            FontFamily = AppTypography.UiFontFamily,
+            FontSize = AppTypography.Scale(13),
+            MaxLength = PaperTitles.MaxTagLength,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            FocusVisualStyle = null
+        };
+        InputMethod.SetIsInputMethodSuspended(tagInputBox, false);
+        InputMethod.SetIsInputMethodEnabled(tagInputBox, true);
+        tagInputBox.TextChanged += (_, _) =>
+        {
+            hintText.Visibility = string.IsNullOrEmpty(tagInputBox.Text)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        };
+
+        inputLayer.Children.Add(hintText);
+        inputLayer.Children.Add(tagInputBox);
+        inputBorder.Child = inputLayer;
+        Grid.SetColumn(inputBorder, 0);
+        inputGrid.Children.Add(inputBorder);
+
+        var addAndApplyButton = DialogButton(Strings.Get("TagDialogAddAndApply"), isDanger: false);
+        addAndApplyButton.Margin = new Thickness(8, 0, 0, 0);
+        addAndApplyButton.Padding = new Thickness(12, 6, 12, 6);
+
+        void CommitInputTag()
+        {
+            var cleaned = PaperTitles.CleanTag(tagInputBox.Text);
+            if (string.IsNullOrEmpty(cleaned))
+            {
+                return;
+            }
+
+            _controller.AddSavedPaperTag(cleaned, applyToPaper: _paper);
+            dialog.DialogResult = true;
+        }
+
+        addAndApplyButton.Click += (_, _) => CommitInputTag();
+        tagInputBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                CommitInputTag();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape)
+            {
+                dialog.DialogResult = false;
+                e.Handled = true;
+            }
+        };
+
+        Grid.SetColumn(addAndApplyButton, 1);
+        inputGrid.Children.Add(addAndApplyButton);
+        layout.Children.Add(inputGrid);
+
+        var savedHeader = new TextBlock
+        {
+            Text = Strings.Get("TagDialogSavedSection"),
+            Foreground = WeakTextBrush,
+            FontSize = AppTypography.Scale(12),
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        layout.Children.Add(savedHeader);
+
+        var chipsWrap = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        layout.Children.Add(chipsWrap);
+
+        var footerGrid = new Grid
+        {
+            Margin = new Thickness(0, 4, 0, 0)
+        };
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var clearCurrentButton = DialogButton(Strings.Get("MenuClearPaperTag"), isDanger: false);
+        clearCurrentButton.Padding = new Thickness(12, 6, 12, 6);
+        clearCurrentButton.Click += (_, _) =>
+        {
+            _controller.SetPaperTag(_paper, "");
+            dialog.DialogResult = true;
+        };
+        Grid.SetColumn(clearCurrentButton, 0);
+        footerGrid.Children.Add(clearCurrentButton);
+
+        var doneButton = DialogButton(Strings.Get("CommonDone"), isDanger: false);
+        doneButton.IsCancel = true;
+        doneButton.Padding = new Thickness(16, 6, 16, 6);
+        doneButton.Click += (_, _) => dialog.DialogResult = false;
+        Grid.SetColumn(doneButton, 2);
+        footerGrid.Children.Add(doneButton);
+
+        void RebuildSavedTagChips()
+        {
+            chipsWrap.Children.Clear();
+            var currentTag = PaperTitles.CleanTag(_paper.Tag);
+            clearCurrentButton.Visibility = string.IsNullOrEmpty(currentTag)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+
+            if (_controller.State.SavedPaperTags.Count == 0)
+            {
+                chipsWrap.Children.Add(new TextBlock
+                {
+                    Text = Strings.Get("TagDialogNoSavedTags"),
+                    Foreground = WeakTextBrush,
+                    FontSize = AppTypography.Scale(12),
+                    Margin = new Thickness(0, 2, 0, 2)
+                });
+                return;
+            }
+
+            foreach (var savedTag in _controller.State.SavedPaperTags.ToList())
+            {
+                var tagValue = PaperTitles.CleanTag(savedTag);
+                if (string.IsNullOrEmpty(tagValue))
+                {
+                    continue;
+                }
+
+                var isCurrent = string.Equals(currentTag, tagValue, StringComparison.Ordinal);
+                var chipBorder = new Border
+                {
+                    CornerRadius = new CornerRadius(RadiusControl),
+                    BorderThickness = new Thickness(1),
+                    BorderBrush = isCurrent ? Theme.ActiveBrush : CapsuleTagBorderBrush,
+                    Background = isCurrent ? CapsuleTagBgBrush : EmptyTagBgBrush,
+                    Margin = new Thickness(0, 0, 6, 6),
+                    SnapsToDevicePixels = true
+                };
+
+                var chipStack = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+
+                var applyArea = new Border
+                {
+                    Background = Brushes.Transparent,
+                    Padding = new Thickness(8, 4, 5, 4),
+                    CornerRadius = new CornerRadius(RadiusControl, 0, 0, RadiusControl),
+                    Cursor = Cursors.Hand,
+                    Child = new TextBlock
+                    {
+                        Text = isCurrent ? $"✓ {tagValue}" : tagValue,
+                        Foreground = TextBrush,
+                        FontSize = AppTypography.Scale(12.5),
+                        FontWeight = isCurrent ? FontWeights.SemiBold : FontWeights.Normal,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                applyArea.MouseEnter += (_, _) => applyArea.Background = HoverBrush;
+                applyArea.MouseLeave += (_, _) => applyArea.Background = Brushes.Transparent;
+                applyArea.MouseLeftButtonUp += (_, e) =>
+                {
+                    _controller.SetPaperTag(_paper, isCurrent ? "" : tagValue);
+                    dialog.DialogResult = true;
+                    e.Handled = true;
+                };
+
+                var removeText = new TextBlock
+                {
+                    Text = "×",
+                    Foreground = WeakTextBrush,
+                    FontFamily = AppTypography.SymbolFontFamily,
+                    FontSize = AppTypography.Scale(13),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Center
+                };
+                var removeArea = new Border
+                {
+                    Background = Brushes.Transparent,
+                    Padding = new Thickness(5, 4, 7, 4),
+                    CornerRadius = new CornerRadius(0, RadiusControl, RadiusControl, 0),
+                    Cursor = Cursors.Hand,
+                    ToolTip = Strings.Format("TagDialogDeleteSavedTagToolTip", tagValue),
+                    Child = removeText
+                };
+                removeArea.MouseEnter += (_, _) =>
+                {
+                    removeArea.Background = TrashHoverBgBrush;
+                    removeText.Foreground = TrashTextBrush;
+                };
+                removeArea.MouseLeave += (_, _) =>
+                {
+                    removeArea.Background = Brushes.Transparent;
+                    removeText.Foreground = WeakTextBrush;
+                };
+                removeArea.MouseLeftButtonUp += (_, e) =>
+                {
+                    _controller.RemoveSavedPaperTag(tagValue);
+                    RebuildSavedTagChips();
+                    e.Handled = true;
+                };
+
+                chipStack.Children.Add(applyArea);
+                chipStack.Children.Add(removeArea);
+                chipBorder.Child = chipStack;
+                chipsWrap.Children.Add(chipBorder);
+            }
+        }
+
+        RebuildSavedTagChips();
+        layout.Children.Add(footerGrid);
+        root.Child = layout;
+        dialog.Content = root;
+        dialog.Loaded += (_, _) =>
+        {
+            tagInputBox.Focus();
+            Keyboard.Focus(tagInputBox);
+        };
+
+        dialog.ShowDialog();
+    }
+
     private static Button DialogButton(string text, bool isDanger)
     {
         var background = isDanger
@@ -3185,11 +4178,11 @@ public sealed partial class PaperWindow : Window
         return null;
     }
 
-    private static Button IconButton(string text, string tooltip)
+    private static Button IconButton(object content, string tooltip)
     {
         return new Button
         {
-            Content = text,
+            Content = content,
             ToolTip = tooltip,
             Width = 28,
             Height = 24,
@@ -3291,6 +4284,11 @@ public sealed partial class PaperWindow : Window
             }
 
             UpdateContextMenuTheme(menu);
+            if (AnimationHelper.IsEnabled && !AnimationHelper.IsSubtle)
+            {
+                menu.Opacity = 0;
+                AnimationHelper.FadeIn(menu, 115);
+            }
         };
         menu.Closed += (_, _) => Dispatcher.BeginInvoke(
             (Action)FlushPendingPaperContextMenuRefresh,
@@ -3477,6 +4475,10 @@ public sealed partial class PaperWindow : Window
         _paperChrome.VerticalAlignment = VerticalAlignment.Top;
         _paperChrome.Width = visualChromeWidth;
         _paperChrome.Height = visualChromeHeight;
+        if (!ReferenceEquals(_shell.CacheMode, FormTransitionBitmapCache))
+        {
+            _shell.CacheMode = FormTransitionBitmapCache;
+        }
         _shellScale.ScaleX = Math.Max(0.01, visualChromeWidth / baseChromeWidth);
         _shellScale.ScaleY = Math.Max(0.01, visualChromeHeight / baseChromeHeight);
         UpdateTransitionCornerRadius(visualChromeWidth, visualChromeHeight, baseChromeWidth, baseChromeHeight);
@@ -3484,6 +4486,10 @@ public sealed partial class PaperWindow : Window
 
     private void ResetTransitionVisuals()
     {
+        if (_shell.CacheMode != null)
+        {
+            _shell.CacheMode = null;
+        }
         _paperChrome.Width = double.NaN;
         _paperChrome.Height = double.NaN;
         _paperChrome.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -3531,10 +4537,29 @@ public sealed partial class PaperWindow : Window
         return Math.Ceiling(
             CapsuleLeftPadding +
             MeasureCapsuleIconWidth() +
+            MeasureCapsuleTagWidth() +
             CapsuleIconGap +
             MeasureCapsuleTitleWidth() +
             CapsuleNormalCloseWidth +
             CapsuleRightPadding);
+    }
+
+    private double MeasureCapsuleTagWidth(double? pixelsPerDip = null)
+    {
+        var tag = PaperTitles.CleanTag(_paper.Tag);
+        if (string.IsNullOrEmpty(tag))
+        {
+            return 0;
+        }
+
+        var textWidth = MeasureCapsuleTextWidth(
+            tag,
+            CapsuleTagFontSize,
+            FontWeights.SemiBold,
+            CapsuleLabelFontFamily,
+            pixelsPerDip);
+        // 4.5px left + 4.5px right padding + 2px border + 1px subpixel guard + CapsuleIconGap
+        return Math.Ceiling(textWidth + 12.0) + CapsuleIconGap;
     }
 
     // The pill window clamps to a minimum width (CapsuleWidth), so for short titles the pill is
@@ -3577,12 +4602,8 @@ public sealed partial class PaperWindow : Window
     // on the font and weight. Measure it with the same SemiBold weight it renders at.
     private double MeasureCapsuleIconWidth(double? pixelsPerDip = null)
     {
-        return MeasureCapsuleTextWidth(
-            CapsuleIconText(),
-            CapsuleIconFontSizeForCurrentPaper(),
-            FontWeights.SemiBold,
-            AppTypography.SymbolFontFamily,
-            pixelsPerDip);
+        _ = pixelsPerDip;
+        return Math.Ceiling(Math.Max(11.5, CapsuleIconFontSizeForCurrentPaper()));
     }
 
     // Single source of truth for "how wide does this text actually render". Uses the same
@@ -3648,7 +4669,11 @@ public sealed partial class PaperWindow : Window
             return;
         }
 
-        if (_isSnappedPresentation && !_paper.IsCollapsed)
+        if (_isSnappedPresentation &&
+            !_paper.IsCollapsed &&
+            !(_controller.State.RememberDeepCapsuleExpandedPosition &&
+              ShouldSaveDeepCapsuleExpandedGeometry &&
+              WindowState != WindowState.Maximized))
         {
             return;
         }

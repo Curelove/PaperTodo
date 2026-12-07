@@ -246,12 +246,14 @@ public sealed partial class PaperWindow
         CancelDeepCapsuleReorderDrag();
         _suppressTodoBackspaceUntilKeyUp = false;
         Mouse.OverrideCursor = null;
+        _controller.ExitFullscreenTypingSession(this);
 
         if (reason == InteractionAbortReason.Deactivated)
         {
             return;
         }
 
+        CloseNoteSearch(restoreFocus: false);
         CloseDeepCapsuleSlotContextMenu();
     }
 

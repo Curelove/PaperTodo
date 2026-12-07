@@ -20,3 +20,13 @@ telemetry-crash.json.tmp
 .codex_decompile_debug/
 extract_code.py
 rollout-*.jsonl
+backups/
+release/
+.local-secrets/
+sync-config.json
+sync-ledger.json
+PaperTodo-backups/
+*.jks
+*.keystore
+*.pass
+*.apk

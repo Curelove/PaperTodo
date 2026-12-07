@@ -177,15 +177,35 @@ public sealed partial class PaperWindow
             displayName = CompactLinkedNoteTitle(displayName, 7, 6);
         }
 
-        var glyph = new TextBlock
+        Viewbox? pathIconView = null;
+        TextBlock? glyph = null;
+        UIElement childElement;
+        if (showName)
         {
-            Text = "",
-            FontWeight = FontWeights.SemiBold,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxWidth = longName ? AppTypography.Scale(150) : AppTypography.Scale(70)
-        };
+            glyph = new TextBlock
+            {
+                Text = displayName,
+                FontFamily = AppTypography.UiFontFamily,
+                FontSize = metrics.LinkedNoteNameFontSize,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = longName ? AppTypography.Scale(150) : AppTypography.Scale(70)
+            };
+            childElement = glyph;
+        }
+        else
+        {
+            pathIconView = PaperIcons.Create(
+                item.LinkedPathIsDirectory == true ? PaperIconGlyph.FolderLink : PaperIconGlyph.LinkChain,
+                Math.Max(11.5, metrics.LinkedNoteIconFontSize),
+                WeakTextBrush);
+            pathIconView.HorizontalAlignment = HorizontalAlignment.Center;
+            pathIconView.VerticalAlignment = VerticalAlignment.Center;
+            childElement = pathIconView;
+        }
+
         var button = new Border
         {
             MinWidth = Math.Max(23, metrics.CheckColumnWidth),
@@ -195,18 +215,23 @@ public sealed partial class PaperWindow
             Padding = showName ? new Thickness(5, 1, 5, 1) : new Thickness(0),
             CornerRadius = new CornerRadius(RadiusControl),
             Cursor = Cursors.Hand,
-            Child = glyph
+            Child = childElement
         };
 
         void Refresh(bool hovered)
         {
-            glyph.Text = showName ? displayName : "\uE71B";
-            glyph.FontFamily = showName
-                ? AppTypography.UiFontFamily
-                : new FontFamily("Segoe MDL2 Assets");
-            glyph.FontSize = showName ? metrics.LinkedNoteNameFontSize : metrics.LinkedNoteIconFontSize;
-            glyph.Foreground = hovered ? TextBrush : WeakTextBrush;
-            glyph.Opacity = hovered ? 1.0 : 0.72;
+            var fg = hovered ? TextBrush : WeakTextBrush;
+            var op = hovered ? 1.0 : 0.72;
+            if (glyph != null)
+            {
+                glyph.Foreground = fg;
+                glyph.Opacity = op;
+            }
+            if (pathIconView != null)
+            {
+                PaperIcons.SetBrush(pathIconView, fg);
+                pathIconView.Opacity = op;
+            }
             button.Background = hovered ? LinkedNoteLightBgBrush : LinkedNoteNormalBgBrush;
             button.ToolTip = Strings.Format("ToolTipOpenLinkedPath", path);
         }

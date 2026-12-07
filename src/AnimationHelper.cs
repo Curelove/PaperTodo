@@ -9,7 +9,45 @@ public static class AnimationHelper
 {
     public static readonly IEasingFunction SmoothEase = new CubicEase { EasingMode = EasingMode.EaseOut };
     public static readonly IEasingFunction QuickEase = new QuadraticEase { EasingMode = EasingMode.EaseOut };
-    public static readonly IEasingFunction SnapEase = new BackEase { Amplitude = 0.3, EasingMode = EasingMode.EaseOut };
+    public static readonly IEasingFunction GentleSpringEase = new BackEase { Amplitude = 0.16, EasingMode = EasingMode.EaseOut };
+    public static readonly IEasingFunction SnapEase = new BackEase { Amplitude = 0.28, EasingMode = EasingMode.EaseOut };
+
+    public static string CurrentLevel
+    {
+        get
+        {
+            var state = AppController.Current?.State;
+            if (state == null)
+            {
+                return MotionLevels.Standard;
+            }
+
+            return MotionLevels.IsValid(state.MotionLevel)
+                ? state.MotionLevel!
+                : MotionLevels.FromLegacy(state.EnableAnimations);
+        }
+    }
+
+    public static bool IsEnabled => CurrentLevel != MotionLevels.Off;
+    public static bool IsRich => CurrentLevel == MotionLevels.Rich;
+    public static bool IsSubtle => CurrentLevel == MotionLevels.Subtle;
+    public static IEasingFunction PrimaryEase => IsRich ? GentleSpringEase : (IsSubtle ? QuickEase : SmoothEase);
+
+    public static int ScaleDurationMs(double baseMs, int minMs = 45)
+    {
+        if (baseMs <= 0)
+        {
+            return 0;
+        }
+
+        return CurrentLevel switch
+        {
+            MotionLevels.Off => 0,
+            MotionLevels.Subtle => Math.Max(minMs, (int)Math.Round(baseMs * 0.56)),
+            MotionLevels.Rich => Math.Max(minMs, (int)Math.Round(baseMs * 1.18)),
+            _ => Math.Max(minMs, (int)Math.Round(baseMs))
+        };
+    }
 
     // 确保元素有 RenderTransform（TransformGroup 包含 ScaleTransform 和 TranslateTransform）
     public static void EnsureTransform(UIElement element)
@@ -73,33 +111,44 @@ public static class AnimationHelper
         IEasingFunction? easing = null,
         EventHandler? onComplete = null)
     {
-        AnimateDouble(element, UIElement.OpacityProperty, opacity, duration, easing ?? QuickEase, onComplete);
+        var scaled = ScaleDurationMs(duration, 35);
+        AnimateDouble(element, UIElement.OpacityProperty, opacity, scaled, easing ?? QuickEase, onComplete);
     }
 
     // 缩放到指定比例
     public static void ScaleTo(UIElement element, double scale, double duration = 200, IEasingFunction? easing = null)
     {
         var transform = GetScaleTransform(element);
-        var ease = easing ?? SmoothEase;
-        AnimateDouble(transform, ScaleTransform.ScaleXProperty, scale, duration, ease);
-        AnimateDouble(transform, ScaleTransform.ScaleYProperty, scale, duration, ease);
+        var scaled = ScaleDurationMs(duration);
+        var ease = IsSubtle ? QuickEase : (easing ?? PrimaryEase);
+        AnimateDouble(transform, ScaleTransform.ScaleXProperty, scale, scaled, ease);
+        AnimateDouble(transform, ScaleTransform.ScaleYProperty, scale, scaled, ease);
     }
 
     // 平移到指定位置
     public static void TranslateTo(UIElement element, double x, double y, double duration = 200, IEasingFunction? easing = null, EventHandler? onComplete = null)
     {
         var transform = GetTranslateTransform(element);
-        var ease = easing ?? SmoothEase;
-        AnimateDouble(transform, TranslateTransform.XProperty, x, duration, ease);
-        AnimateDouble(transform, TranslateTransform.YProperty, y, duration, ease, onComplete);
+        var scaled = ScaleDurationMs(duration);
+        var ease = IsSubtle ? QuickEase : (easing ?? PrimaryEase);
+        AnimateDouble(transform, TranslateTransform.XProperty, x, scaled, ease);
+        AnimateDouble(transform, TranslateTransform.YProperty, y, scaled, ease, onComplete);
     }
 
     // 颜色过渡
     public static void TransitionColor(Brush brush, Color toColor, double duration = 300)
     {
-        if (brush is not SolidColorBrush solidBrush) return;
+        if (brush is not SolidColorBrush solidBrush || solidBrush.IsFrozen) return;
 
-        var anim = new ColorAnimation(toColor, TimeSpan.FromMilliseconds(duration))
+        var scaled = ScaleDurationMs(duration);
+        if (scaled <= 0)
+        {
+            solidBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
+            solidBrush.Color = toColor;
+            return;
+        }
+
+        var anim = new ColorAnimation(toColor, TimeSpan.FromMilliseconds(scaled))
         {
             EasingFunction = SmoothEase
         };
@@ -131,9 +180,16 @@ public static class AnimationHelper
     // 快速弹跳（用于强调）
     public static void QuickBounce(UIElement element, double scale = 1.03, double duration = 100)
     {
+        if (!IsEnabled || IsSubtle)
+        {
+            return;
+        }
+
+        var adjustedScale = IsRich ? 1.0 + ((scale - 1.0) * 1.25) : scale;
+        var scaled = ScaleDurationMs(duration, 40);
         var transform = GetScaleTransform(element);
-        BounceDouble(transform, ScaleTransform.ScaleXProperty, scale, duration);
-        BounceDouble(transform, ScaleTransform.ScaleYProperty, scale, duration);
+        BounceDouble(transform, ScaleTransform.ScaleXProperty, adjustedScale, scaled);
+        BounceDouble(transform, ScaleTransform.ScaleYProperty, adjustedScale, scaled);
     }
 
     private static void AnimateDouble(
@@ -148,6 +204,12 @@ public static class AnimationHelper
         var animatable = (IAnimatable)target;
         animatable.BeginAnimation(property, null);
         target.SetValue(property, value);
+
+        if (duration <= 0 || Math.Abs(from - value) < 0.0005)
+        {
+            onComplete?.Invoke(target, EventArgs.Empty);
+            return;
+        }
 
         var animation = new DoubleAnimation(from, value, TimeSpan.FromMilliseconds(duration))
         {
@@ -175,6 +237,12 @@ public static class AnimationHelper
     // 闪烁高亮（用于撤销提示）
     public static void FlashHighlight(Border element, Color highlightColor, double duration = 120)
     {
+        var scaled = ScaleDurationMs(duration, 45);
+        if (scaled <= 0)
+        {
+            return;
+        }
+
         var originalBg = element.Background;
         var highlightBrush = new SolidColorBrush(Colors.Transparent);
         element.Background = highlightBrush;
@@ -183,7 +251,7 @@ public static class AnimationHelper
         {
             From = Colors.Transparent,
             To = Color.FromArgb((byte)(highlightColor.A * 0.4), highlightColor.R, highlightColor.G, highlightColor.B),
-            Duration = TimeSpan.FromMilliseconds(duration),
+            Duration = TimeSpan.FromMilliseconds(scaled),
             AutoReverse = true,
             EasingFunction = new QuadraticEase()
         };

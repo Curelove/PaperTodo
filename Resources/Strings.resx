@@ -101,6 +101,9 @@
   <data name="MarkdownRenderOff" xml:space="preserve">
     <value>关闭</value>
   </data>
+  <data name="FullscreenTopmostModeConceal" xml:space="preserve">
+    <value>智能收起</value>
+  </data>
   <data name="FullscreenTopmostModeAvoid" xml:space="preserve">
     <value>避让</value>
   </data>
@@ -213,7 +216,7 @@
     <value>无法粘贴</value>
   </data>
   <data name="NotePasteRejectedMessage" xml:space="preserve">
-    <value>粘贴内容超过单次 30000 字符、单行 6000 字符或笔记 100000 字符上限，未插入任何内容。</value>
+    <value>粘贴内容超过单次 {0:N0} 字符、单行 {1:N0} 字符或笔记 {2:N0} 字符上限，未插入任何内容。</value>
   </data>
   <data name="ImageStoreUnavailable" xml:space="preserve">
     <value>图片数据文件无法加载。为避免覆盖现有图片，当前已停止写入图片数据。</value>
@@ -336,7 +339,7 @@
     <value>{0} {1} · {2}</value>
   </data>
   <data name="PaperLimitMessage" xml:space="preserve">
-    <value>纸片已达到 100 张上限。
+    <value>纸片已达到 200 张上限。
 请删除不再需要的纸片后再新建。</value>
   </data>
   <data name="PaperLimitTitle" xml:space="preserve">
@@ -483,7 +486,7 @@
     <value>Markdown 显示</value>
   </data>
   <data name="SettingsFullscreenTopmostMode" xml:space="preserve">
-    <value>避让全屏窗口</value>
+    <value>全屏悬浮策略</value>
   </data>
   <data name="SettingsTodoVisualSize" xml:space="preserve">
     <value>待办大小</value>
@@ -592,8 +595,10 @@
 增强：标题、列表和强调更美观。</value>
   </data>
   <data name="TipFullscreenTopmostMode" xml:space="preserve">
-    <value>检测到视频、游戏等全屏时，纸片与边缘胶囊可暂时避让；
-「保持置顶」则始终可见。</value>
+    <value>检测到游戏、视频等全屏窗口时：
+「智能收起」保持置顶并把贴边胶囊收为边缘窄条，鼠标移近边缘时滑出；
+「保持置顶」始终完整显示在全屏画面上方；
+「避让」退到全屏窗口后方。</value>
   </data>
   <data name="TipTodoVisualSize" xml:space="preserve">
     <value>调整待办文字、行高与间距。</value>
@@ -1041,5 +1046,283 @@
   </data>
   <data name="TipCompactMasterCapsule" xml:space="preserve">
     <value>主胶囊仅显示展开／收起箭头，并缩短宽度；关闭后恢复原有文字与数量显示。</value>
+  </data>
+  <data name="SettingsAllowDeepCapsuleCrossEdgeDrag" xml:space="preserve">
+    <value>允许贴边胶囊跨侧／跨屏拖拽</value>
+  </data>
+  <data name="TipAllowDeepCapsuleCrossEdgeDrag" xml:space="preserve">
+    <value>开启后，按住贴边胶囊向内拖拽超过一定距离会脱离为半透明悬浮胶囊，可拖到屏幕另一侧或另一块显示器边缘；若未跨过屏幕中线便松手，将自动动效归位。</value>
+  </data>
+  <data name="SettingsEnableNoteLinkClick" xml:space="preserve">
+    <value>允许点击打开笔记内链接</value>
+  </data>
+  <data name="TipEnableNoteLinkClick" xml:space="preserve">
+    <value>开启后，预览时点击或编辑时按住 Ctrl 点击笔记内的网页链接即可打开；关闭后链接不再响应点击，避免误触。</value>
+  </data>
+  <data name="DefaultSavedPaperTagPendingSend" xml:space="preserve">
+    <value>待发</value>
+  </data>
+  <data name="TopBarAddTagBadge" xml:space="preserve">
+    <value>+ 标签</value>
+  </data>
+  <data name="ToolTipPaperTagEmpty" xml:space="preserve">
+    <value>点击添加或管理纸片标签</value>
+  </data>
+  <data name="ToolTipPaperTagActive" xml:space="preserve">
+    <value>标签：{0}（点击切换／管理，中键清除）</value>
+  </data>
+  <data name="MenuTagSection" xml:space="preserve">
+    <value>标签</value>
+  </data>
+  <data name="MenuTagSectionCurrent" xml:space="preserve">
+    <value>标签：{0}</value>
+  </data>
+  <data name="MenuClearPaperTag" xml:space="preserve">
+    <value>清除当前标签</value>
+  </data>
+  <data name="MenuManagePaperTags" xml:space="preserve">
+    <value>＋ 新建／管理标签…</value>
+  </data>
+  <data name="TagDialogTitle" xml:space="preserve">
+    <value>纸片与胶囊标签</value>
+  </data>
+  <data name="TagDialogSubtitle" xml:space="preserve">
+    <value>新建的标签会自动持久保存，可在任意纸片或贴边胶囊上一键复用。</value>
+  </data>
+  <data name="TagDialogInputHint" xml:space="preserve">
+    <value>输入标签名称（如：待发、重要）</value>
+  </data>
+  <data name="TagDialogAddAndApply" xml:space="preserve">
+    <value>添加并应用</value>
+  </data>
+  <data name="TagDialogSavedSection" xml:space="preserve">
+    <value>已保存标签（点击应用，点 × 删除）</value>
+  </data>
+  <data name="TagDialogNoSavedTags" xml:space="preserve">
+    <value>暂无已保存的标签，可在上方输入创建。</value>
+  </data>
+  <data name="TagDialogDeleteSavedTagToolTip" xml:space="preserve">
+    <value>从常用标签库中删除“{0}”</value>
+  </data>
+  <data name="CommonDone" xml:space="preserve">
+    <value>完成</value>
+  </data>
+  <data name="MenuFindInNote" xml:space="preserve">
+    <value>查找… (Ctrl+F)</value>
+  </data>
+  <data name="NoteSearchPlaceholder" xml:space="preserve">
+    <value>在笔记中查找…</value>
+  </data>
+  <data name="NoteSearchCountFormat" xml:space="preserve">
+    <value>{0}/{1}</value>
+  </data>
+  <data name="NoteSearchNoMatches" xml:space="preserve">
+    <value>0/0</value>
+  </data>
+  <data name="ToolTipNoteSearchNoMatches" xml:space="preserve">
+    <value>未找到匹配内容</value>
+  </data>
+  <data name="ToolTipNoteSearchMatchCase" xml:space="preserve">
+    <value>区分大小写</value>
+  </data>
+  <data name="ToolTipNoteSearchPrevious" xml:space="preserve">
+    <value>上一个匹配 (Shift+Enter / Shift+F3)</value>
+  </data>
+  <data name="ToolTipNoteSearchNext" xml:space="preserve">
+    <value>下一个匹配 (Enter / F3)</value>
+  </data>
+  <data name="ToolTipNoteSearchClose" xml:space="preserve">
+    <value>关闭查找 (Esc)</value>
+  </data>
+  <data name="SettingsFullscreenStripOpacity" xml:space="preserve">
+    <value>全屏窄条透明度</value>
+  </data>
+  <data name="TipFullscreenStripOpacity" xml:space="preserve">
+    <value>「智能收起」状态下屏幕边缘提示窄条的清晰度（0%–100%）。
+设为 0% 时平时完全透明，鼠标移近边缘仍可唤出胶囊。</value>
+  </data>
+  <data name="FullscreenStripInvisibleValue" xml:space="preserve">
+    <value>0%（全透明）</value>
+  </data>
+  <data name="SettingsFullscreenTaskbarGuard" xml:space="preserve">
+    <value>全屏时防止弹出任务栏</value>
+  </data>
+  <data name="TipFullscreenTaskbarGuard" xml:space="preserve">
+    <value>在全屏应用所在的屏幕上，悬停、展开、拖拽或勾选纸片不会抢走焦点；仅当在全屏屏上的纸片内点击文本框打字时，按屏压住该屏自身任务栏，不影响其他屏幕任务栏或窗口布局。</value>
+  </data>
+  <data name="SettingsMotionLevel" xml:space="preserve">
+    <value>动效等级</value>
+  </data>
+  <data name="TipMotionLevel" xml:space="preserve">
+    <value>调节纸片与胶囊的过渡动效：
+「灵动」带轻柔回弹与呼吸微光；
+「标准」干脆顺滑；
+「克制」仅保留短促淡入淡出；
+「关闭」立即切换无过渡。</value>
+  </data>
+  <data name="MotionLevelRich" xml:space="preserve">
+    <value>灵动</value>
+  </data>
+  <data name="MotionLevelStandard" xml:space="preserve">
+    <value>标准</value>
+  </data>
+  <data name="MotionLevelSubtle" xml:space="preserve">
+    <value>克制</value>
+  </data>
+  <data name="MotionLevelOff" xml:space="preserve">
+    <value>关闭</value>
+  </data>
+  <data name="CapsuleScrollHintSuffix" xml:space="preserve">
+    <value>（滚轮翻页）</value>
+  </data>
+  <data name="SettingsEmptyCapsuleVisualMode" xml:space="preserve">
+    <value>空便签胶囊显示</value>
+  </data>
+  <data name="TipEmptyCapsuleVisualMode" xml:space="preserve">
+    <value>不增加额外角标，通过纸面质感、虚线描边与空白页图标区分空便签与已有内容的胶囊。鼠标悬停或展开时自动恢复清晰。</value>
+  </data>
+  <data name="EmptyCapsuleVisualModeOff" xml:space="preserve">
+    <value>关闭</value>
+  </data>
+  <data name="EmptyCapsuleVisualModeMist" xml:space="preserve">
+    <value>轻雾退隐</value>
+  </data>
+  <data name="EmptyCapsuleVisualModeDashed" xml:space="preserve">
+    <value>虚线留白</value>
+  </data>
+  <data name="MenuExport" xml:space="preserve">
+    <value>导出</value>
+  </data>
+  <data name="MenuExportCurrentMd" xml:space="preserve">
+    <value>当前纸片（Markdown）</value>
+  </data>
+  <data name="MenuExportCurrentHtml" xml:space="preserve">
+    <value>当前纸片（HTML 含内嵌图）</value>
+  </data>
+  <data name="MenuExportAllNotesMd" xml:space="preserve">
+    <value>全部笔记（Markdown ZIP）</value>
+  </data>
+  <data name="MenuExportAllNotesHtml" xml:space="preserve">
+    <value>全部笔记（HTML ZIP）</value>
+  </data>
+  <data name="MenuExportAllTodosMd" xml:space="preserve">
+    <value>全部待办（Markdown ZIP）</value>
+  </data>
+  <data name="MenuExportAllTodosHtml" xml:space="preserve">
+    <value>全部待办（HTML ZIP）</value>
+  </data>
+  <data name="MenuExportAllPapersMd" xml:space="preserve">
+    <value>全部内容（Markdown ZIP）</value>
+  </data>
+  <data name="MenuExportAllPapersHtml" xml:space="preserve">
+    <value>全部内容（HTML ZIP）</value>
+  </data>
+  <data name="ExportSuccessMessage" xml:space="preserve">
+    <value>已成功导出：{0}</value>
+  </data>
+  <data name="ExportFailureTitle" xml:space="preserve">
+    <value>导出失败</value>
+  </data>
+  <data name="ExportEmptyScopeMessage" xml:space="preserve">
+    <value>所选范围内暂无可导出的纸片。</value>
+  </data>
+  <data name="SettingsSync" xml:space="preserve">
+    <value>跨端同步</value>
+  </data>
+  <data name="SettingsSyncSectionPairing" xml:space="preserve">
+    <value>手机端双向同步与配对</value>
+  </data>
+  <data name="SettingsSyncEnable" xml:space="preserve">
+    <value>启用手机端实时双向同步</value>
+  </data>
+  <data name="TipSyncEnable" xml:space="preserve">
+    <value>开启后通过端到端加密通道与手机端 PaperTodo 实时双向同步纸片内容与标签；仅同步内容层，绝不改乱电脑端纸片位置与折展状态。</value>
+  </data>
+  <data name="SettingsSyncArrivalMode" xml:space="preserve">
+    <value>手机端新建纸片在电脑的落位方式</value>
+  </data>
+  <data name="TipSyncArrivalMode" xml:space="preserve">
+    <value>控制你在手机上新建的纸片同步到电脑时的出现方式：默认静默折叠入屏幕边缘胶囊队列，不弹窗、不抢焦点。</value>
+  </data>
+  <data name="SyncArrivalEdgeCapsule" xml:space="preserve">
+    <value>贴边胶囊</value>
+  </data>
+  <data name="SyncArrivalHidden" xml:space="preserve">
+    <value>隐藏列表</value>
+  </data>
+  <data name="SyncStatusDisabled" xml:space="preserve">
+    <value>未开启</value>
+  </data>
+  <data name="SyncStatusConnecting" xml:space="preserve">
+    <value>正在连接</value>
+  </data>
+  <data name="SyncStatusConnected" xml:space="preserve">
+    <value>已连接 · 实时同步</value>
+  </data>
+  <data name="SyncStatusReconnecting" xml:space="preserve">
+    <value>等待重连</value>
+  </data>
+  <data name="SyncStatusError" xml:space="preserve">
+    <value>连接异常</value>
+  </data>
+  <data name="SyncPaperSummary" xml:space="preserve">
+    <value>{0} 张纸片 · 回收站 {1}</value>
+  </data>
+  <data name="SyncQrHint" xml:space="preserve">
+    <value>用手机端 PaperTodo 扫描二维码，或点击下方复制配对码粘贴导入。密钥仅存本地，全程端到端加密。</value>
+  </data>
+  <data name="SyncCopyPairingCode" xml:space="preserve">
+    <value>复制配对码</value>
+  </data>
+  <data name="SyncPastePairingCode" xml:space="preserve">
+    <value>粘贴配对码</value>
+  </data>
+  <data name="SyncNowButton" xml:space="preserve">
+    <value>立即双向对账</value>
+  </data>
+  <data name="SyncResetKeyButton" xml:space="preserve">
+    <value>重置配对密钥</value>
+  </data>
+  <data name="SyncPairingCopied" xml:space="preserve">
+    <value>已复制加密配对码，可在手机端直接粘贴绑定。</value>
+  </data>
+  <data name="SyncPairingImported" xml:space="preserve">
+    <value>已导入新配对密钥并启动同步。</value>
+  </data>
+  <data name="SyncPairingInvalid" xml:space="preserve">
+    <value>剪贴板中未检测到有效的 PaperTodo 配对码。</value>
+  </data>
+  <data name="SettingsSyncDataSafety" xml:space="preserve">
+    <value>自动梯度备份</value>
+  </data>
+  <data name="SyncOpenBackupsButton" xml:space="preserve">
+    <value>打开备份目录</value>
+  </data>
+  <data name="SyncRunBackupNowButton" xml:space="preserve">
+    <value>立即检查备份</value>
+  </data>
+  <data name="SyncBackupTriggered" xml:space="preserve">
+    <value>已在后台执行梯度备份检查（PaperTodo-backups）。</value>
+  </data>
+  <data name="SyncBackupExplain" xml:space="preserve">
+    <value>程序每 10 分钟在后台自动检查并在 PaperTodo-backups 目录滚动保留 10 分钟、6 小时、3 天、30 天四档压缩备份包。</value>
+  </data>
+  <data name="SettingsSyncTrashHeader" xml:space="preserve">
+    <value>跨端回收站（30 天保留 · {0}）</value>
+  </data>
+  <data name="SyncTrashEmpty" xml:space="preserve">
+    <value>回收站为空。任一端删除的纸片会先在此保留 30 天，防止误删或旧设备回流。</value>
+  </data>
+  <data name="SyncTrashRestore" xml:space="preserve">
+    <value>还原</value>
+  </data>
+  <data name="SyncTrashPurge" xml:space="preserve">
+    <value>清空</value>
+  </data>
+  <data name="SettingsSyncActivityHeader" xml:space="preserve">
+    <value>最近同步记录</value>
+  </data>
+  <data name="SyncActivityNone" xml:space="preserve">
+    <value>暂无同步记录。</value>
   </data>
 </root>

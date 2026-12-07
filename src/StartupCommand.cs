@@ -8,6 +8,8 @@ public enum StartupCommandKind
     Toggle,
     NewTodo,
     NewNote,
+    Settings,
+    SettingsVisual,
     Exit
 }
 
@@ -20,14 +22,25 @@ public sealed class StartupCommand
         "default-language"
     ];
 
-    public StartupCommand(StartupCommandKind kind, string? defaultLanguage = null)
+    private static readonly string[] IsolatedDataDirOptionNames =
+    [
+        "isolated-data-dir",
+        "data-dir"
+    ];
+
+    public StartupCommand(
+        StartupCommandKind kind,
+        string? defaultLanguage = null,
+        string? isolatedDataDirectory = null)
     {
         Kind = kind;
         DefaultLanguage = defaultLanguage;
+        IsolatedDataDirectory = isolatedDataDirectory;
     }
 
     public StartupCommandKind Kind { get; }
     public string? DefaultLanguage { get; }
+    public string? IsolatedDataDirectory { get; }
 
     public bool CreatesPaper => Kind is StartupCommandKind.NewTodo or StartupCommandKind.NewNote;
 
@@ -39,6 +52,7 @@ public sealed class StartupCommand
         var hasMeaningfulArgument = false;
         var hasCommandCandidate = false;
         string? defaultLanguage = null;
+        string? isolatedDataDirectory = null;
 
         for (var index = 0; index < args.Count; index++)
         {
@@ -49,7 +63,7 @@ public sealed class StartupCommand
             }
 
             hasMeaningfulArgument = true;
-            if (TryParseDefaultLanguageOption(argument, out var inlineLanguage, out var needsSeparateValue))
+            if (TryParseNamedOption(argument, DefaultLanguageOptionNames, out var inlineLanguage, out var needsSeparateValue))
             {
                 if (!string.IsNullOrWhiteSpace(inlineLanguage))
                 {
@@ -65,6 +79,22 @@ public sealed class StartupCommand
                 continue;
             }
 
+            if (TryParseNamedOption(argument, IsolatedDataDirOptionNames, out var inlineDataDir, out var needsSeparateDataDir))
+            {
+                if (!string.IsNullOrWhiteSpace(inlineDataDir))
+                {
+                    isolatedDataDirectory = inlineDataDir.Trim();
+                }
+                else if (needsSeparateDataDir &&
+                    index + 1 < args.Count &&
+                    IsSeparateOptionValue(args[index + 1]))
+                {
+                    isolatedDataDirectory = args[++index].Trim();
+                }
+
+                continue;
+            }
+
             if (!hasCommandCandidate)
             {
                 kind = ParseKind(Normalize(argument));
@@ -72,15 +102,14 @@ public sealed class StartupCommand
             }
         }
 
-        // A language-only invocation is meaningful but is not a window command. In particular,
-        // forwarding it to an already-running instance must not fall through to the no-argument
-        // default of Show.
+        // A language-only or data-dir-only invocation is meaningful but is not a window command.
+        // Forwarding it to an already-running instance must not fall through to Show.
         if (!hasCommandCandidate && hasMeaningfulArgument)
         {
             kind = StartupCommandKind.None;
         }
 
-        return new StartupCommand(kind, defaultLanguage);
+        return new StartupCommand(kind, defaultLanguage, isolatedDataDirectory);
     }
 
     private static StartupCommandKind ParseKind(string command)
@@ -92,22 +121,25 @@ public sealed class StartupCommand
             "toggle" => StartupCommandKind.Toggle,
             "new-todo" or "todo" => StartupCommandKind.NewTodo,
             "new-note" or "note" or "paper" => StartupCommandKind.NewNote,
+            "settings" => StartupCommandKind.Settings,
+            "settings-visual" => StartupCommandKind.SettingsVisual,
             "exit" or "quit" => StartupCommandKind.Exit,
             _ => StartupCommandKind.None
         };
     }
 
-    private static bool TryParseDefaultLanguageOption(
+    private static bool TryParseNamedOption(
         string argument,
-        out string? inlineLanguage,
+        string[] optionNames,
+        out string? inlineValue,
         out bool needsSeparateValue)
     {
         var option = argument.Trim().TrimStart('-', '/');
-        foreach (var name in DefaultLanguageOptionNames)
+        foreach (var name in optionNames)
         {
             if (string.Equals(option, name, StringComparison.OrdinalIgnoreCase))
             {
-                inlineLanguage = null;
+                inlineValue = null;
                 needsSeparateValue = true;
                 return true;
             }
@@ -117,14 +149,14 @@ public sealed class StartupCommand
                 var prefix = name + separator;
                 if (option.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    inlineLanguage = option[prefix.Length..];
+                    inlineValue = option[prefix.Length..];
                     needsSeparateValue = false;
                     return true;
                 }
             }
         }
 
-        inlineLanguage = null;
+        inlineValue = null;
         needsSeparateValue = false;
         return false;
     }

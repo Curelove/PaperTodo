@@ -1,6 +1,23 @@
 <div align="center">
 
-# PaperTodo · 一张纸
+# PaperTodo · CrossSync 改版（PC + Android 双向同步）
+
+> **原项目声明（Required Notice）**  
+> PaperTodo Copyright © 2026 snownico0722. PaperTodo is licensed under the PolyForm Noncommercial License 1.0.0 together with the PaperTodo Individual Professional Use Additional Permission 1.0, available in the original project LICENSE file at https://github.com/snownico0722/PaperTodo/blob/main/LICENSE.md. Original project: https://github.com/snownico0722/PaperTodo
+>
+> 本仓库为基于原项目 `v3.40`（`3.x` 分支）的非商业个人维护改版分支（`custom-sync`），完整保留原项目授权条款与上游纯净分支（`3.x` / `main`），严禁用于商业售卖。
+
+### 本改版新增特性（相对原版 v3.40）
+
+- **PC ↔ Android 端到端加密实时双向同步**：内置 AES-256-GCM 端到端加密同步引擎与「设置 → 跨端同步」二维码配对页，按单张纸片独立分片突破公共节点 64 KB 限制；仅同步内容层，绝不改乱电脑端纸片位置与折展状态，手机新建纸片默认静默折入屏幕边缘胶囊队列，并配双端 30 天回收站防误删。
+- **轻量化原生安卓配套端（`mobile/`）与应用内一键更新**：暖纸 / 墨灰 / 松青 / 蔷薇四色主题适配，支持手机与平板双栏、智能侧边栏悬浮小窗及空便签区分，内置 GitHub Releases 一键检查与强制 SHA-256 校验原地覆盖升级。
+- **空便签侧边胶囊三档区分与冷启动性能优化**：支持「关闭 / 轻雾退隐 / 虚线留白」三档识别空便签胶囊；按需构建编辑器与右键菜单，显著降低多胶囊常驻内存占用。
+- **择优内化上游 v4.0 实用能力**：纸片数量上限提至 200 张；新增 `PaperTodo-backups/` 四档自动梯度压缩备份（10 分钟 / 6 小时 / 3 天 / 30 天）；右键新增「导出」子菜单（单篇 Markdown / 含内嵌图片 HTML 与批量 ZIP）。
+- **其他日常增强**：全屏零闪烁智能收起窄条与全屏打字防弹出任务栏、持久标签徽章、四档动效等级、超长贴边胶囊队列鼠标滚轮翻页、单篇 500 万字长笔记性能与笔记内 `Ctrl+F` 快捷查找。
+
+---
+
+# PaperTodo · 一张纸（原项目介绍）
 
 **让桌面上有几张安静、可用、不打扰人的纸。**
 

@@ -60,6 +60,7 @@ public sealed partial class AppController
             window.UpdateTheme();
         }
         foreach (var m in _masterCapsules.Values) m.UpdateTheme();
+        RefreshFullscreenEdgeStripsTheme();
 
         RebuildTrayMenu();
         RefreshSettingsWindowContent();
@@ -327,7 +328,8 @@ public sealed partial class AppController
         }
 
         State.FullscreenTopmostMode = normalized;
-        RefreshFullscreenAvoidanceRuntime();
+        State.FullscreenConcealMigratedV1 = true;
+        RefreshFullscreenRuntimeFromSettings();
         SaveNow();
         RefreshSettingsWindowContent();
     }
@@ -336,11 +338,151 @@ public sealed partial class AppController
     {
         var segments = new[]
         {
-            (FullscreenTopmostModes.Avoid, Strings.Get("FullscreenTopmostModeAvoid")),
-            (FullscreenTopmostModes.StayOnTop, Strings.Get("FullscreenTopmostModeStayOnTop"))
+            (FullscreenTopmostModes.Conceal, Strings.Get("FullscreenTopmostModeConceal")),
+            (FullscreenTopmostModes.StayOnTop, Strings.Get("FullscreenTopmostModeStayOnTop")),
+            (FullscreenTopmostModes.Avoid, Strings.Get("FullscreenTopmostModeAvoid"))
         };
 
         return CreateSegmentSelector(segments, FullscreenTopmostModes.Normalize(State.FullscreenTopmostMode), SetFullscreenTopmostMode);
+    }
+
+    private void SetMotionLevel(string level)
+    {
+        var normalized = MotionLevels.Normalize(level, State.EnableAnimations);
+        var current = MotionLevels.Normalize(State.MotionLevel, State.EnableAnimations);
+        if (current == normalized && State.MotionLevel == normalized)
+        {
+            return;
+        }
+
+        State.MotionLevel = normalized;
+        State.EnableAnimations = MotionLevels.ToEnableAnimations(normalized);
+        if (!State.EnableAnimations)
+        {
+            foreach (var window in _windows.Values)
+            {
+                window.SettleAnimationsForDisabledSetting();
+            }
+            ArrangeDeepCapsules(animate: false);
+        }
+
+        RefreshFullscreenRuntimeFromSettings();
+        SaveNow();
+        RefreshSettingsWindowContent();
+    }
+
+    private UIElement CreateMotionLevelSegmentSelector()
+    {
+        var segments = new[]
+        {
+            (MotionLevels.Rich, Strings.Get("MotionLevelRich")),
+            (MotionLevels.Standard, Strings.Get("MotionLevelStandard")),
+            (MotionLevels.Subtle, Strings.Get("MotionLevelSubtle")),
+            (MotionLevels.Off, Strings.Get("MotionLevelOff"))
+        };
+
+        return CreateSegmentSelector(
+            segments,
+            MotionLevels.Normalize(State.MotionLevel, State.EnableAnimations),
+            SetMotionLevel);
+    }
+
+    private void SetFullscreenStripIdleOpacity(int value)
+    {
+        var normalized = FullscreenStripOpacities.Normalize(value);
+        if (State.FullscreenStripIdleOpacity == normalized)
+        {
+            return;
+        }
+
+        State.FullscreenStripIdleOpacity = normalized;
+        RefreshFullscreenRuntimeFromSettings();
+        SaveNow();
+    }
+
+    private string FullscreenStripIdleOpacityText()
+    {
+        var normalized = FullscreenStripOpacities.Normalize(State.FullscreenStripIdleOpacity);
+        return normalized == 0
+            ? Strings.Get("FullscreenStripInvisibleValue")
+            : $"{normalized}%";
+    }
+
+    private UIElement CreateFullscreenStripOpacityStepper()
+    {
+        var isConceal = FullscreenTopmostModes.Normalize(State.FullscreenTopmostMode) == FullscreenTopmostModes.Conceal;
+        var container = new Border
+        {
+            BorderBrush = TrayBorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Background = Brushes.Transparent,
+            Margin = new Thickness(0, 4, 0, 8),
+            Height = 28,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            IsEnabled = isConceal,
+            Opacity = isConceal ? 1.0 : 0.52
+        };
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var valueText = new TextBlock
+        {
+            Text = FullscreenStripIdleOpacityText(),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            FontSize = AppTypography.Scale(12.5),
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TrayTextBrush
+        };
+        Grid.SetColumn(valueText, 1);
+
+        Border StepButton(string glyph, int column, int delta)
+        {
+            var glyphText = new TextBlock
+            {
+                Text = glyph,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                FontFamily = AppTypography.SymbolFontFamily,
+                FontSize = AppTypography.Scale(15),
+                Foreground = TrayTextBrush
+            };
+            var button = new Border
+            {
+                Width = 34,
+                Background = Brushes.Transparent,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                Child = glyphText
+            };
+            button.MouseEnter += (_, _) => button.Background = TrayHoverBrush;
+            button.MouseLeave += (_, _) => button.Background = Brushes.Transparent;
+            button.MouseLeftButtonDown += (_, e) =>
+            {
+                SetFullscreenStripIdleOpacity(State.FullscreenStripIdleOpacity + delta);
+                valueText.Text = FullscreenStripIdleOpacityText();
+                e.Handled = true;
+            };
+            Grid.SetColumn(button, column);
+            return button;
+        }
+
+        grid.Children.Add(StepButton("−", 0, -FullscreenStripOpacities.Step));
+        grid.Children.Add(valueText);
+        grid.Children.Add(StepButton("＋", 2, FullscreenStripOpacities.Step));
+        container.Child = grid;
+        return container;
+    }
+
+    private void ToggleFullscreenTaskbarGuard()
+    {
+        State.FullscreenTaskbarGuard = !State.FullscreenTaskbarGuard;
+        RefreshFullscreenRuntimeFromSettings();
+        SaveNow();
+        RefreshSettingsWindowContent();
     }
 
     private void SetTodoVisualSize(string size)
@@ -530,6 +672,9 @@ public sealed partial class AppController
         }
     }
 
+    private bool _animateNextSettingsPageSwitch;
+    private UIElement? _lastBuiltSettingsPageBody;
+
     private UIElement CreateSegmentSelector((string Key, string Label)[] segments, string activeKey, Action<string> onSelect)
     {
         var container = new Border
@@ -537,9 +682,9 @@ public sealed partial class AppController
             BorderBrush = TrayBorderBrush,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(6),
-            Background = Brushes.Transparent,
+            Background = Theme.SegmentTrackBrush,
             Margin = new Thickness(0, 4, 0, 10),
-            Height = 26,
+            Height = 28,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
 
@@ -557,8 +702,8 @@ public sealed partial class AppController
 
             var segmentBorder = new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Margin = new Thickness(1),
+                CornerRadius = new CornerRadius(4.5),
+                Margin = new Thickness(1.5),
                 Background = isActive ? Theme.ActiveBrush : Brushes.Transparent,
                 Cursor = System.Windows.Input.Cursors.Hand
             };
@@ -736,6 +881,8 @@ public sealed partial class AppController
 
         if (_settingsWindow != null)
         {
+            _animateNextSettingsPageSwitch = previousPage != page;
+            _settingsWindow.Topmost = HasAnyFullscreenMonitor && !ShouldAvoidFullscreenTopmost;
             RefreshSettingsWindowContent();
             _settingsWindow.Show();
             _settingsWindow.Activate();
@@ -753,7 +900,7 @@ public sealed partial class AppController
             AllowsTransparency = true,
             Background = Brushes.Transparent,
             ShowInTaskbar = false,
-            Topmost = false,
+            Topmost = HasAnyFullscreenMonitor && !ShouldAvoidFullscreenTopmost,
             WindowStartupLocation = WindowStartupLocation.CenterScreen,
             FontFamily = AppTypography.UiFontFamily,
             FontSize = AppTypography.Scale(12),
@@ -798,8 +945,13 @@ public sealed partial class AppController
             _settingsRememberDeepCapsuleExpandedPositionCheckBox = null;
             _settingsCollapseExpandedDeepCapsuleOnClickCheckBox = null;
             _settingsCapsuleCollapseAllCheckBox = null;
+            _settingsAllowDeepCapsuleCrossEdgeDragCheckBox = null;
+            _settingsEmptyCapsuleModeLabel = null;
+            _settingsEmptyCapsuleModeSelector = null;
             _settingsPageScrollViewer = null;
             _settingsPageScrollViewerPage = null;
+            _lastBuiltSettingsPageBody = null;
+            _animateNextSettingsPageSwitch = false;
             DiscardShortcutDraft();
             _settingsWindow = null;
         };
@@ -872,6 +1024,24 @@ public sealed partial class AppController
         window.Content = content;
         window.Width = width;
         window.Height = fittedHeight;
+
+        if (_animateNextSettingsPageSwitch)
+        {
+            _animateNextSettingsPageSwitch = false;
+            var fadeMs = AnimationHelper.ScaleDurationMs(115, 45);
+            if (fadeMs > 0 && _lastBuiltSettingsPageBody != null)
+            {
+                _lastBuiltSettingsPageBody.Opacity = 0.62;
+                var fadeAnim = new System.Windows.Media.Animation.DoubleAnimation(
+                    0.62,
+                    1.0,
+                    TimeSpan.FromMilliseconds(fadeMs))
+                {
+                    EasingFunction = AnimationHelper.QuickEase
+                };
+                _lastBuiltSettingsPageBody.BeginAnimation(UIElement.OpacityProperty, fadeAnim);
+            }
+        }
 
         if (preserveAnchor)
         {
@@ -986,6 +1156,12 @@ public sealed partial class AppController
         DockPanel.SetDock(titleRow, Dock.Top);
         root.Children.Add(titleRow);
 
+        if (_settingsPage == SettingsPage.Sync)
+        {
+            root.Children.Add(WrapSettingsPageContent(BuildSyncSettingsPage(), enableScroll));
+            return WrapSettingsWindowContent(root, fittedHeight, enableScroll);
+        }
+
         if (_settingsPage == SettingsPage.Shortcuts)
         {
             root.Children.Add(WrapSettingsPageContent(BuildShortcutSettingsPage(), enableScroll));
@@ -1013,6 +1189,9 @@ public sealed partial class AppController
         _settingsRememberDeepCapsuleExpandedPositionCheckBox = null;
         _settingsCollapseExpandedDeepCapsuleOnClickCheckBox = null;
         _settingsCapsuleCollapseAllCheckBox = null;
+        _settingsAllowDeepCapsuleCrossEdgeDragCheckBox = null;
+        _settingsEmptyCapsuleModeLabel = null;
+        _settingsEmptyCapsuleModeSelector = null;
 
         var columns = new Grid
         {
@@ -1039,16 +1218,25 @@ public sealed partial class AppController
         _settingsStartupCheckBox = SettingsToggle(Strings.Get("TrayStartup"), SystemSettingsHelper.IsStartupEnabled(), ToggleStartup);
         leftColumn.Children.Add(WrapWithHint(_settingsStartupCheckBox, "TipStartup"));
         leftColumn.Children.Add(WrapWithHint(SettingsToggle(Strings.Get("SettingsEnableToolTips"), State.EnableToolTips, ToggleToolTips), "TipEnableToolTips"));
-        leftColumn.Children.Add(WrapWithHint(SettingsToggle(Strings.Get("SettingsEnableAnimations"), State.EnableAnimations, ToggleAnimations), "TipEnableAnimations"));
+        leftColumn.Children.Add(WrapWithHint(SettingsFieldLabel(Strings.Get("SettingsMotionLevel"), topMargin: 8), "TipMotionLevel"));
+        leftColumn.Children.Add(CreateMotionLevelSegmentSelector());
+        leftColumn.Children.Add(WrapWithHint(SettingsFieldLabel(Strings.Get("SettingsFullscreenTopmostMode"), topMargin: 6), "TipFullscreenTopmostMode"));
+        leftColumn.Children.Add(CreateFullscreenTopmostModeSegmentSelector());
+        var isConcealMode = FullscreenTopmostModes.Normalize(State.FullscreenTopmostMode) == FullscreenTopmostModes.Conceal;
+        var stripOpacityLabel = SettingsFieldLabel(Strings.Get("SettingsFullscreenStripOpacity"), topMargin: 2);
+        stripOpacityLabel.Opacity = isConcealMode ? 1.0 : 0.6;
+        leftColumn.Children.Add(WrapWithHint(stripOpacityLabel, "TipFullscreenStripOpacity"));
+        leftColumn.Children.Add(CreateFullscreenStripOpacityStepper());
+        leftColumn.Children.Add(WrapWithHint(
+            SettingsToggle(Strings.Get("SettingsFullscreenTaskbarGuard"), State.FullscreenTaskbarGuard, ToggleFullscreenTaskbarGuard),
+            "TipFullscreenTaskbarGuard"));
         if (advanced)
         {
             _settingsHidePapersFromTaskbarCheckBox = MarkAdvancedSetting(SettingsToggle(Strings.Get("SettingsHidePapersFromTaskbar"), State.HidePapersFromTaskbar, ToggleHidePapersFromTaskbar));
             _settingsHidePapersFromWindowSwitcherCheckBox = MarkAdvancedSetting(SettingsToggle(Strings.Get("SettingsHidePapersFromWindowSwitcher"), State.HidePapersFromWindowSwitcher, ToggleHidePapersFromWindowSwitcher));
             leftColumn.Children.Add(AdvancedSettingsBlock(
                 WrapWithHint(_settingsHidePapersFromTaskbarCheckBox, "TipHidePapersFromTaskbar"),
-                WrapWithHint(_settingsHidePapersFromWindowSwitcherCheckBox, "TipHidePapersFromWindowSwitcher"),
-                WrapWithHint(SettingsFieldLabel(Strings.Get("SettingsFullscreenTopmostMode"), topMargin: 8), "TipFullscreenTopmostMode"),
-                CreateFullscreenTopmostModeSegmentSelector()));
+                WrapWithHint(_settingsHidePapersFromWindowSwitcherCheckBox, "TipHidePapersFromWindowSwitcher")));
         }
 
         leftColumn.Children.Add(WrapWithHint(SettingsFieldLabel(Strings.Get("TrayMarkdownRenderMode"), topMargin: 8), "TipMarkdownRender"));
@@ -1084,6 +1272,7 @@ public sealed partial class AppController
         _settingsRememberDeepCapsuleExpandedPositionCheckBox = SettingsToggle(Strings.Get("SettingsRememberDeepCapsuleExpandedPosition"), State.RememberDeepCapsuleExpandedPosition, ToggleRememberDeepCapsuleExpandedPosition);
         _settingsCollapseExpandedDeepCapsuleOnClickCheckBox = SettingsToggle(Strings.Get("SettingsCollapseExpandedDeepCapsuleOnClick"), State.CollapseExpandedDeepCapsuleOnClick, ToggleCollapseExpandedDeepCapsuleOnClick);
         _settingsCapsuleCollapseAllCheckBox = SettingsToggle(Strings.Get("SettingsCapsuleCollapseAll"), State.UseCapsuleCollapseAll, ToggleCapsuleCollapseAll);
+        _settingsAllowDeepCapsuleCrossEdgeDragCheckBox = SettingsToggle(Strings.Get("SettingsAllowDeepCapsuleCrossEdgeDrag"), State.AllowDeepCapsuleCrossEdgeDrag, ToggleAllowDeepCapsuleCrossEdgeDrag);
         rightColumn.Children.Add(WrapWithHint(_settingsCapsuleModeCheckBox, "TipCapsuleMode"));
         rightColumn.Children.Add(WrapWithHint(_settingsDeepCapsuleModeCheckBox, "TipDeepCapsuleMode"));
         rightColumn.Children.Add(WrapWithHint(_settingsDeepCapsuleExpandedSlotCheckBox, "TipShowDeepCapsuleWhileExpanded"));
@@ -1091,6 +1280,13 @@ public sealed partial class AppController
         // Master-capsule control sits one slot above "collapse expanded on click".
         rightColumn.Children.Add(WrapWithHint(_settingsCapsuleCollapseAllCheckBox, "TipCapsuleCollapseAll"));
         rightColumn.Children.Add(WrapWithHint(_settingsCollapseExpandedDeepCapsuleOnClickCheckBox, "TipCollapseExpandedDeepCapsuleOnClick"));
+        rightColumn.Children.Add(WrapWithHint(_settingsAllowDeepCapsuleCrossEdgeDragCheckBox, "TipAllowDeepCapsuleCrossEdgeDrag"));
+        var emptyCapsuleLabel = SettingsFieldLabel(Strings.Get("SettingsEmptyCapsuleVisualMode"), topMargin: 8);
+        _settingsEmptyCapsuleModeLabel = emptyCapsuleLabel;
+        rightColumn.Children.Add(WrapWithHint(emptyCapsuleLabel, "TipEmptyCapsuleVisualMode"));
+        var emptyCapsuleSelector = (FrameworkElement)CreateEmptyCapsuleVisualModeSegmentSelector();
+        _settingsEmptyCapsuleModeSelector = emptyCapsuleSelector;
+        rightColumn.Children.Add(emptyCapsuleSelector);
         RefreshSettingsCapsuleToggleStates();
         if (advanced)
         {
@@ -1149,6 +1345,7 @@ public sealed partial class AppController
         var runLinkedScriptCapsulesToggle = SettingsToggle(Strings.Get("SettingsRunLinkedScriptCapsulesOnClick"), State.RunLinkedScriptCapsulesOnClick, ToggleRunLinkedScriptCapsulesOnClick);
         runLinkedScriptCapsulesToggle.IsEnabled = State.EnableTodoNoteLinks;
         rightColumn.Children.Add(WrapWithHint(runLinkedScriptCapsulesToggle, "TipRunLinkedScriptCapsulesOnClick"));
+        rightColumn.Children.Add(WrapWithHint(SettingsToggle(Strings.Get("SettingsEnableNoteLinkClick"), State.EnableNoteLinkClick, ToggleEnableNoteLinkClick), "TipEnableNoteLinkClick"));
         var separator = new Border
         {
             Width = 1,
@@ -1338,7 +1535,11 @@ public sealed partial class AppController
         State.HidePapersFromWindowSwitcher = true;
         State.EnableToolTips = true;
         State.EnableAnimations = true;
-        State.FullscreenTopmostMode = FullscreenTopmostModes.Avoid;
+        State.MotionLevel = MotionLevels.Standard;
+        State.FullscreenTopmostMode = FullscreenTopmostModes.Conceal;
+        State.FullscreenConcealMigratedV1 = true;
+        State.FullscreenStripIdleOpacity = FullscreenStripOpacities.Default;
+        State.FullscreenTaskbarGuard = true;
         State.MarkdownRenderMode = MarkdownRenderModes.Enhanced;
         State.ShowTopBarNewTodoButton = true;
         State.ShowTopBarNewNoteButton = true;
@@ -1356,6 +1557,8 @@ public sealed partial class AppController
         State.CompactMasterCapsule = false;
         ResetDeepCapsuleStartTopMargins();
         State.CollapseExpandedDeepCapsuleOnClick = false;
+        State.AllowDeepCapsuleCrossEdgeDrag = false;
+        State.EmptyCapsuleVisualMode = EmptyCapsuleVisualModes.Mist;
         State.MaxTitleLength = PaperTitles.DefaultMaxTitleLength;
         State.DeepCapsuleTitleMeasureCharacterLimit = 0;
         State.AutoCompressLargeImages = true;
@@ -1367,6 +1570,7 @@ public sealed partial class AppController
         State.ShowLinkedPathExtensionOnly = false;
         State.HideLinkedNotesFromCapsules = false;
         State.RunLinkedScriptCapsulesOnClick = false;
+        State.EnableNoteLinkClick = true;
         NormalizePaperSystemVisibilitySettings();
         ClampPaperTitlesToMaxLength(State.MaxTitleLength);
         _imageStore.AutoCompressLargeImages = State.AutoCompressLargeImages;
@@ -1422,7 +1626,7 @@ public sealed partial class AppController
     {
         RefreshPaperSystemVisibility(reapplyTaskbarShellState: true);
         RefreshTopBarNewPaperButtonsSetting();
-        RefreshTopmostForForegroundWindow();
+        RefreshFullscreenRuntimeFromSettings();
 
         foreach (var window in _windows.Values)
         {
@@ -1434,6 +1638,8 @@ public sealed partial class AppController
             window.UpdateDeepCapsuleMode();
             window.UpdateDeepCapsuleExpandedSlotMode();
             window.UpdateEdgeCapsuleCloseButtonMode();
+            window.UpdateEmptyCapsuleVisualMode();
+            window.UpdateNoteLinkClickSetting();
         }
 
         ArrangeDeepCapsules(animate: false);
@@ -1446,16 +1652,19 @@ public sealed partial class AppController
         const string generalKey = "general";
         const string visualKey = "visual";
         const string shortcutsKey = "shortcuts";
+        const string syncKey = "sync";
         var segments = new[]
         {
             (Key: generalKey, Label: Strings.Get("SettingsBehavior")),
             (Key: visualKey, Label: Strings.Get("SettingsVisual")),
-            (Key: shortcutsKey, Label: Strings.Get("SettingsShortcuts"))
+            (Key: shortcutsKey, Label: Strings.Get("SettingsShortcuts")),
+            (Key: syncKey, Label: Strings.Get("SettingsSync"))
         };
         var activeKey = _settingsPage switch
         {
             SettingsPage.Visual => visualKey,
             SettingsPage.Shortcuts => shortcutsKey,
+            SettingsPage.Sync => syncKey,
             _ => generalKey
         };
 
@@ -1463,10 +1672,12 @@ public sealed partial class AppController
         var container = new Border
         {
             CornerRadius = new CornerRadius(5),
-            Background = TrayHoverBrush, // Sunken tab track background
+            Background = Theme.SegmentTrackBrush,
+            BorderBrush = TrayBorderBrush,
+            BorderThickness = new Thickness(1),
             Margin = new Thickness(0),
-            Height = 24,
-            Width = 228,
+            Height = 25,
+            Width = 304,
             HorizontalAlignment = HorizontalAlignment.Left
         };
 
@@ -1528,6 +1739,7 @@ public sealed partial class AppController
                 {
                     visualKey => SettingsPage.Visual,
                     shortcutsKey => SettingsPage.Shortcuts,
+                    syncKey => SettingsPage.Sync,
                     _ => SettingsPage.General
                 });
             };
@@ -1549,6 +1761,7 @@ public sealed partial class AppController
             Padding = new Thickness(0, 0, 0, enableScroll ? 28 : 24),
             Child = content
         };
+        _lastBuiltSettingsPageBody = body;
 
         if (!enableScroll)
         {
@@ -1577,6 +1790,19 @@ public sealed partial class AppController
     {
         var overlay = new Grid();
         overlay.Children.Add(root);
+
+        var topRim = new Border
+        {
+            Height = 1,
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(-4, -12, -4, 0),
+            Background = Theme.PaperRimBrush,
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false
+        };
+        Panel.SetZIndex(topRim, 9);
+        overlay.Children.Add(topRim);
 
         var signature = BuildSettingsSignature(reserveScrollBar);
         Panel.SetZIndex(signature, 10);
@@ -1621,7 +1847,8 @@ public sealed partial class AppController
                      {
                          SettingsPage.General,
                          SettingsPage.Visual,
-                         SettingsPage.Shortcuts
+                         SettingsPage.Shortcuts,
+                         SettingsPage.Sync
                      })
             {
                 _settingsPage = page;
@@ -1914,6 +2141,20 @@ public sealed partial class AppController
         {
             _settingsCapsuleCollapseAllCheckBox.IsChecked = State.UseCapsuleCollapseAll;
             _settingsCapsuleCollapseAllCheckBox.IsEnabled = State.UseCapsuleMode && State.UseDeepCapsuleMode;
+        }
+        if (_settingsAllowDeepCapsuleCrossEdgeDragCheckBox != null)
+        {
+            _settingsAllowDeepCapsuleCrossEdgeDragCheckBox.IsChecked = State.AllowDeepCapsuleCrossEdgeDrag;
+            _settingsAllowDeepCapsuleCrossEdgeDragCheckBox.IsEnabled = State.UseCapsuleMode && State.UseDeepCapsuleMode;
+        }
+        if (_settingsEmptyCapsuleModeLabel != null)
+        {
+            _settingsEmptyCapsuleModeLabel.Opacity = State.UseCapsuleMode ? 1.0 : 0.55;
+        }
+        if (_settingsEmptyCapsuleModeSelector != null)
+        {
+            _settingsEmptyCapsuleModeSelector.IsEnabled = State.UseCapsuleMode;
+            _settingsEmptyCapsuleModeSelector.Opacity = State.UseCapsuleMode ? 1.0 : 0.55;
         }
     }
 
@@ -2211,6 +2452,7 @@ public sealed partial class AppController
     private void ToggleAnimations()
     {
         State.EnableAnimations = !State.EnableAnimations;
+        State.MotionLevel = MotionLevels.FromLegacy(State.EnableAnimations);
         if (!State.EnableAnimations)
         {
             foreach (var window in _windows.Values)
@@ -2219,6 +2461,7 @@ public sealed partial class AppController
             }
             ArrangeDeepCapsules(animate: false);
         }
+        RefreshFullscreenRuntimeFromSettings();
         SaveNow();
         RefreshSettingsWindowContent();
     }
@@ -2607,6 +2850,57 @@ public sealed partial class AppController
         State.CollapseExpandedDeepCapsuleOnClick = !State.CollapseExpandedDeepCapsuleOnClick;
         SaveNow();
         RefreshSettingsCapsuleToggleStates();
+    }
+
+    private void ToggleAllowDeepCapsuleCrossEdgeDrag()
+    {
+        State.AllowDeepCapsuleCrossEdgeDrag = !State.AllowDeepCapsuleCrossEdgeDrag;
+        SaveNow();
+        RefreshSettingsCapsuleToggleStates();
+    }
+
+    private UIElement CreateEmptyCapsuleVisualModeSegmentSelector()
+    {
+        var segments = new[]
+        {
+            (EmptyCapsuleVisualModes.Off, Strings.Get("EmptyCapsuleVisualModeOff")),
+            (EmptyCapsuleVisualModes.Mist, Strings.Get("EmptyCapsuleVisualModeMist")),
+            (EmptyCapsuleVisualModes.Dashed, Strings.Get("EmptyCapsuleVisualModeDashed"))
+        };
+
+        return CreateSegmentSelector(
+            segments,
+            EmptyCapsuleVisualModes.Normalize(State.EmptyCapsuleVisualMode),
+            SetEmptyCapsuleVisualMode);
+    }
+
+    private void SetEmptyCapsuleVisualMode(string mode)
+    {
+        var normalized = EmptyCapsuleVisualModes.Normalize(mode);
+        if (State.EmptyCapsuleVisualMode == normalized)
+        {
+            return;
+        }
+
+        State.EmptyCapsuleVisualMode = normalized;
+        foreach (var window in _windows.Values)
+        {
+            window.UpdateEmptyCapsuleVisualMode();
+        }
+
+        SaveNow();
+        RefreshSettingsWindowContent();
+    }
+
+    private void ToggleEnableNoteLinkClick()
+    {
+        State.EnableNoteLinkClick = !State.EnableNoteLinkClick;
+        foreach (var window in _windows.Values)
+        {
+            window.UpdateNoteLinkClickSetting();
+        }
+        SaveNow();
+        RefreshSettingsWindowContent();
     }
 
     private void ToggleCompactMasterCapsule()

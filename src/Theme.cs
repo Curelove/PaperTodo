@@ -160,6 +160,37 @@ public static class Theme
     public static Brush HoverBrush => Tint((byte)(IsDark ? 48 : 32));
     public static Brush CapsuleFocusBorderBrush => Solid(Mix(Current.Active, Current.Text, IsDark ? 0.38 : 0.08));
 
+    // 纸张上缘微光与书签压痕画刷：在四套配色深浅模式下赋予细腻纸感而不产生玻璃炫光。
+    public static Brush PaperRimBrush => Solid(IsDark
+        ? WithAlpha(Lighten(Current.PaperBorder, 0.36), 62)
+        : WithAlpha(Colors.White, 168));
+    public static Brush CapsuleSpineBrush => Solid(WithAlpha(
+        Mix(Current.PaperBorder, Current.Active, IsDark ? 0.32 : 0.22),
+        (byte)(IsDark ? 128 : 148)));
+
+    // 开启「空便签胶囊区分」时：有内容胶囊获得微提墨色与更清晰书脊压痕，空便签按档位呈现「轻雾退隐」或「虚线留白」。
+    public static Brush CapsuleFilledTextBrush => Solid(Mix(Current.WeakText, Current.Text, IsDark ? 0.58 : 0.54));
+    public static Brush CapsuleFilledIconBrush => Solid(Mix(Current.WeakText, Current.Text, IsDark ? 0.64 : 0.44));
+    public static Brush CapsuleFilledSpineBrush => Solid(WithAlpha(
+        Mix(Current.PaperBorder, Current.Active, IsDark ? 0.56 : 0.48),
+        (byte)(IsDark ? 192 : 204)));
+
+    public static Brush EmptyCapsuleMistPaperBrush => Solid(WithAlpha(Current.Paper, (byte)(IsDark ? 164 : 174)));
+    public static Brush EmptyCapsuleMistBorderBrush => Solid(WithAlpha(Current.PaperBorder, (byte)(IsDark ? 152 : 172)));
+    public static Brush EmptyCapsuleMistTextBrush => Solid(WithAlpha(Current.WeakText, (byte)(IsDark ? 196 : 198)));
+    public static Brush EmptyCapsuleMistIconBrush => Solid(WithAlpha(Current.WeakText, (byte)(IsDark ? 178 : 176)));
+
+    public static Brush EmptyCapsuleDashedPaperBrush => Solid(IsDark
+        ? Darken(Current.Paper, 0.14)
+        : Mix(Current.Paper, Colors.White, 0.54));
+    public static Brush EmptyCapsuleDashedBorderBrush => Solid(Mix(Current.PaperBorder, Current.WeakText, IsDark ? 0.44 : 0.50));
+    public static Brush EmptyCapsuleDashedTextBrush => Solid(WithAlpha(Current.WeakText, (byte)(IsDark ? 192 : 186)));
+    public static Brush EmptyCapsuleDashedIconBrush => Solid(WithAlpha(Current.WeakText, (byte)(IsDark ? 176 : 170)));
+    public static Brush FullscreenStripBrush => Solid(Mix(Current.Paper, Current.Active, IsDark ? 0.36 : 0.22));
+    public static Brush FullscreenStripBorderBrush => Solid(Mix(Current.PaperBorder, Current.Active, IsDark ? 0.52 : 0.42));
+    public static Brush FullscreenStripAccentBrush => Solid(Mix(Current.Active, Current.Link, 0.30));
+    public static Brush SegmentTrackBrush => Tint((byte)(IsDark ? 34 : 24));
+
     // ---- 派生画刷 ----
     /// <summary>在当前主题的暖色叠加基上按 alpha 取一层半透明画刷。</summary>
     public static Brush Tint(byte alpha) => Solid(WithAlpha(Current.Tint, alpha));
@@ -172,6 +203,19 @@ public static class Theme
 
     /// <summary>Markdown 浏览态淡化标记用的弱前景（正文色的低透明版）。</summary>
     public static Brush SyntaxFadeBrush => Solid(WithAlpha(Current.Text, (byte)(IsDark ? 78 : 72)));
+
+    // 笔记内查找高亮：普通命中带柔和琥珀主题混色，当前命中加深并带清晰描边，保证深浅四套配色下正文高对比可读。
+    private static Color SearchHighlightTone => Mix(
+        Current.Active,
+        IsDark ? Color.FromRgb(242, 194, 78) : Color.FromRgb(234, 174, 44),
+        IsDark ? 0.56 : 0.58);
+
+    public static Brush SearchMatchBrush => Solid(WithAlpha(SearchHighlightTone, (byte)(IsDark ? 68 : 66)));
+    public static Brush SearchActiveMatchBrush => Solid(WithAlpha(SearchHighlightTone, (byte)(IsDark ? 124 : 118)));
+    public static Brush SearchActiveMatchBorderBrush => Solid(WithAlpha(
+        Mix(SearchHighlightTone, Current.Link, 0.35),
+        (byte)(IsDark ? 232 : 216)));
+    public static Brush SearchBarBackgroundBrush => Solid(Mix(Current.Paper, Current.Tint, IsDark ? 0.08 : 0.055));
 
     // 勾选框三态：hover 描边朝正文色靠（浅色变深、深色变亮，方向自适应）；
     // active hover 在强调色上压暗；未选 hover 底用极淡叠加。

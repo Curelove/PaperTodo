@@ -32,6 +32,11 @@ public sealed partial class MarkdownTextBox
 
             var offset = Math.Clamp(characterIndex, 0, Document.TextLength);
             var line = Document.GetLineByOffset(offset);
+            if (line.Length > MaxInlineMarkdownLineLength)
+            {
+                return false;
+            }
+
             var relativeOffset = Math.Clamp(offset - line.Offset, 0, line.Length);
 
             if (RenderOptions.HighlightLinks)
@@ -97,14 +102,9 @@ public sealed partial class MarkdownTextBox
         foreach (var rect in BackgroundGeometryBuilder.GetRectsForSegment(
                      textView,
                      segment,
-                     true))
+                     false))
         {
-            var hitRect = new Rect(
-                rect.X - 2,
-                rect.Y - 2,
-                rect.Width + 4,
-                rect.Height + 4);
-            if (hitRect.Contains(point))
+            if (rect.Contains(point))
             {
                 return true;
             }

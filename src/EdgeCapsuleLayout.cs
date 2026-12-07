@@ -117,6 +117,63 @@ public static class EdgeCapsuleLayout
         return Math.Min(desiredTop, maxTop);
     }
 
+    public static double MaxScrollOffsetDip(Rect area, double startTopMargin, int slotCount, int visualOffset)
+    {
+        var safeOffset = Math.Max(0, visualOffset);
+        var realCount = Math.Max(0, slotCount - safeOffset);
+        if (realCount <= 1 || area.IsEmpty || area.Height <= 0)
+        {
+            return 0;
+        }
+
+        var normalizedMargin = NormalizeStartTopMargin(startTopMargin, area, slotCount);
+        var viewportTop = area.Top + normalizedMargin + safeOffset * SlotHeight;
+        var viewportBottom = area.Bottom - TopMargin;
+        var viewportHeight = Math.Max(PaperLayoutDefaults.CapsuleHeight, viewportBottom - viewportTop);
+        var totalHeight = PaperLayoutDefaults.CapsuleHeight + (realCount - 1) * SlotHeight;
+        return Math.Max(0, Math.Round(totalHeight - viewportHeight, 1));
+    }
+
+    public static double ScrolledTopForIndex(
+        int visualIndex,
+        int visualOffset,
+        double startTopMargin,
+        Rect area,
+        int slotCount,
+        double scrollOffsetDip,
+        out bool clippedByScroll)
+    {
+        clippedByScroll = false;
+        var safeOffset = Math.Max(0, visualOffset);
+        if (visualIndex < safeOffset)
+        {
+            return TopForIndex(visualIndex, startTopMargin, area, slotCount);
+        }
+
+        var maxScroll = MaxScrollOffsetDip(area, startTopMargin, slotCount, safeOffset);
+        if (maxScroll <= 0.5)
+        {
+            return TopForIndex(visualIndex, startTopMargin, area, slotCount);
+        }
+
+        var clampedScroll = Math.Clamp(
+            double.IsFinite(scrollOffsetDip) ? scrollOffsetDip : 0,
+            0,
+            maxScroll);
+        var normalizedMargin = NormalizeStartTopMargin(startTopMargin, area, slotCount);
+        var viewportTop = area.Top + normalizedMargin + safeOffset * SlotHeight;
+        var viewportBottom = Math.Max(viewportTop + PaperLayoutDefaults.CapsuleHeight, area.Bottom - TopMargin);
+        var rawTop = area.Top + normalizedMargin + Math.Max(0, visualIndex) * SlotHeight - clampedScroll;
+
+        var clippedAbove = rawTop < viewportTop - 2.0;
+        var clippedBelow = rawTop + PaperLayoutDefaults.CapsuleHeight > viewportBottom + 2.0;
+        clippedByScroll = clippedAbove || clippedBelow;
+
+        var minTop = Math.Max(area.Top + TopMargin, viewportTop);
+        var maxTop = Math.Max(minTop, viewportBottom - PaperLayoutDefaults.CapsuleHeight);
+        return Math.Clamp(rawTop, minTop, maxTop);
+    }
+
     public static double MaxStartTopMarginForCount(int slotCount, Rect area)
     {
         var count = Math.Max(1, slotCount);

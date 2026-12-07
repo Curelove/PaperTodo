@@ -94,6 +94,8 @@ public sealed partial class PaperWindow
         {
             FocusTodoItem(targetFocus, focusPlacement);
         }
+
+        RefreshCapsuleEmptyStateIfChanged();
     }
 
     // A checkbox changes one item's ordering. Keep every unrelated editor attached so
@@ -123,6 +125,19 @@ public sealed partial class PaperWindow
             return;
         }
 
+        double? oldRowTopY = null;
+        if (AnimationHelper.IsEnabled && oldRow.IsLoaded && _todoPanel.IsLoaded)
+        {
+            try
+            {
+                oldRowTopY = oldRow.TranslatePoint(new Point(0, 0), _todoPanel).Y;
+            }
+            catch
+            {
+                oldRowTopY = null;
+            }
+        }
+
         _todoRowsGeneration++;
         if (ReferenceEquals(_linkedNoteDropRow, oldRow))
         {
@@ -144,6 +159,39 @@ public sealed partial class PaperWindow
         _todoRows.Remove(newRow); // BuildTodoRow registers its new row at the list's end.
         _todoRows.Insert(targetIndex, newRow);
         _todoPanel.Children.Insert(targetIndex, newRow);
+        newRow.Opacity = item.Done ? 0.78 : 1.0;
+
+        if (oldRowTopY.HasValue && AnimationHelper.IsEnabled)
+        {
+            var capturedOldY = oldRowTopY.Value;
+            var targetOpacity = item.Done ? 0.78 : 1.0;
+            newRow.Opacity = 0.35;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_todoRows.Contains(newRow) || !_todoPanel.IsLoaded || !newRow.IsLoaded)
+                {
+                    newRow.Opacity = targetOpacity;
+                    return;
+                }
+
+                try
+                {
+                    var newTopY = newRow.TranslatePoint(new Point(0, 0), _todoPanel).Y;
+                    var deltaY = Math.Clamp(capturedOldY - newTopY, -64.0, 64.0);
+                    if (Math.Abs(deltaY) > 2.0)
+                    {
+                        AnimationHelper.GetTranslateTransform(newRow).Y = deltaY;
+                        AnimationHelper.TranslateTo(newRow, 0, 0, 175, AnimationHelper.PrimaryEase);
+                    }
+                }
+                catch
+                {
+                    // Ignore coordinate race
+                }
+
+                AnimationHelper.FadeTo(newRow, targetOpacity, 165);
+            }, System.Windows.Threading.DispatcherPriority.Render);
+        }
     }
 
     private void FocusTodoItem(string? itemId, TodoFocusPlacement placement = TodoFocusPlacement.End)
@@ -155,8 +203,18 @@ public sealed partial class PaperWindow
 
         Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (IsClosed || !IsVisible)
+            {
+                return;
+            }
+
             if (_todoEditors.TryGetValue(itemId, out var box))
             {
+                _controller.EnterFullscreenTypingSession(this);
+                if (!IsActive)
+                {
+                    Activate();
+                }
                 box.Focus();
                 box.CaretIndex = placement == TodoFocusPlacement.Start ? 0 : box.Text.Length;
             }
@@ -186,23 +244,20 @@ public sealed partial class PaperWindow
 
         _appendArea = area;
 
-        var plus = new TextBlock
-        {
-            Text = "＋",
-            Foreground = WeakTextBrush,
-            Opacity = 0.42,
-            FontFamily = AppTypography.SymbolFontFamily,
-            FontSize = metrics.AppendGlyphFontSize,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var plusIcon = PaperIcons.Create(
+            PaperIconGlyph.Plus,
+            Math.Max(11.5, metrics.AppendGlyphFontSize - 1.5),
+            WeakTextBrush);
+        plusIcon.Opacity = 0.45;
+        plusIcon.HorizontalAlignment = HorizontalAlignment.Center;
+        plusIcon.VerticalAlignment = VerticalAlignment.Center;
 
-        area.Child = plus;
+        area.Child = plusIcon;
 
         area.MouseEnter += (_, _) =>
         {
             area.Background = AppendHoverBgBrush;
-            plus.Opacity = 0.7;
+            plusIcon.Opacity = 0.76;
         };
 
         area.MouseLeave += (_, _) =>
@@ -228,6 +283,7 @@ public sealed partial class PaperWindow
             return;
         }
 
+        var metrics = TodoVisualSizes.Metrics(_controller.State.TodoVisualSize);
         if (active)
         {
             if (hovered)
@@ -243,13 +299,18 @@ public sealed partial class PaperWindow
                 _appendArea.BorderThickness = new Thickness(1);
             }
 
-            if (_appendArea.Child is TextBlock text)
+            if (_appendArea.Child is Viewbox icon)
             {
-                var metrics = TodoVisualSizes.Metrics(_controller.State.TodoVisualSize);
-                text.Text = "🗑";
-                text.Foreground = TrashTextBrush;
-                text.Opacity = hovered ? 1.0 : 0.65;
-                text.FontSize = metrics.TrashGlyphFontSize;
+                PaperIcons.SetGlyph(icon, PaperIconGlyph.Trash);
+                PaperIcons.SetBrush(icon, TrashTextBrush);
+                var trashSize = Math.Max(12.5, metrics.TrashGlyphFontSize - 1.0);
+                icon.Width = trashSize;
+                icon.Height = trashSize;
+                icon.Opacity = hovered ? 1.0 : 0.72;
+                if (hovered)
+                {
+                    AnimationHelper.QuickBounce(icon, 1.12, 85);
+                }
             }
         }
         else
@@ -258,13 +319,14 @@ public sealed partial class PaperWindow
             _appendArea.BorderBrush = AppendBorderBrush;
             _appendArea.BorderThickness = new Thickness(1);
 
-            if (_appendArea.Child is TextBlock text)
+            if (_appendArea.Child is Viewbox icon)
             {
-                var metrics = TodoVisualSizes.Metrics(_controller.State.TodoVisualSize);
-                text.Text = "＋";
-                text.Foreground = WeakTextBrush;
-                text.Opacity = 0.42;
-                text.FontSize = metrics.AppendGlyphFontSize;
+                PaperIcons.SetGlyph(icon, PaperIconGlyph.Plus);
+                PaperIcons.SetBrush(icon, WeakTextBrush);
+                var plusSize = Math.Max(11.5, metrics.AppendGlyphFontSize - 1.5);
+                icon.Width = plusSize;
+                icon.Height = plusSize;
+                icon.Opacity = 0.45;
             }
         }
     }
@@ -463,6 +525,7 @@ public sealed partial class PaperWindow
         text.TextChanged += (_, _) =>
         {
             item.Text = text.Text;
+            RefreshCapsuleEmptyStateIfChanged();
             _controller.MarkDirty();
         };
 
@@ -500,7 +563,9 @@ public sealed partial class PaperWindow
             item.Done = true;
             text.IsDone = true;
             text.Foreground = BrightWeakTextBrush;
+            RefreshCapsuleEmptyStateIfChanged();
             _controller.MarkDirty();
+            AnimationHelper.QuickBounce(check, 1.14, 95);
 
             if (_controller.State.AutoClearCompletedTodos)
             {
@@ -515,7 +580,7 @@ public sealed partial class PaperWindow
             }
 
             // 完成动画：只淡化，不缩小
-            if (_controller.State.EnableAnimations)
+            if (AnimationHelper.IsEnabled)
             {
                 AnimationHelper.FadeTo(row, 0.75, 200, AnimationHelper.QuickEase);
             }
@@ -527,6 +592,7 @@ public sealed partial class PaperWindow
             item.Done = false;
             text.IsDone = false;
             text.Foreground = TextBrush;
+            RefreshCapsuleEmptyStateIfChanged();
             _controller.MarkDirty();
 
             if (MoveTodoItemAfterDoneChange(item, done: false))
@@ -536,7 +602,7 @@ public sealed partial class PaperWindow
             }
 
             // 取消完成动画
-            if (_controller.State.EnableAnimations)
+            if (AnimationHelper.IsEnabled)
             {
                 AnimationHelper.FadeTo(row, 1.0, 150);
             }
@@ -625,7 +691,7 @@ public sealed partial class PaperWindow
 
             string LinkedNoteButtonLabel(bool isTodoMultiline)
             {
-                var title = allowLongLinkedNoteTitle
+                return allowLongLinkedNoteTitle
                     ? CompactLinkedNoteTitleByDisplayWidth(
                         linkedNoteTitle,
                         isTodoMultiline ? 20 : 10,
@@ -633,8 +699,9 @@ public sealed partial class PaperWindow
                     : isTodoMultiline
                         ? CompactLinkedNoteTitle(linkedNoteTitle, 6, 5)
                         : CompactLinkedNoteTitle(linkedNoteTitle, 3, 3);
-                return runLinkedScriptOnClick ? "⚡ " + title : title;
             }
+
+            var scriptIconOffset = runLinkedScriptOnClick ? Math.Ceiling(AppTypography.Scale(13)) : 0;
 
             double LegacyLinkedNoteButtonWidth(bool isTodoMultiline)
             {
@@ -645,9 +712,9 @@ public sealed partial class PaperWindow
 
             double LegacyLinkedNoteTextMaxWidth(bool isTodoMultiline)
             {
-                return metrics.CheckColumnWidth * (isTodoMultiline
+                return Math.Max(14, metrics.CheckColumnWidth * (isTodoMultiline
                     ? runLinkedScriptOnClick ? 2.15 : 1.8
-                    : runLinkedScriptOnClick ? 2.35 : 2);
+                    : runLinkedScriptOnClick ? 2.35 : 2) - scriptIconOffset);
             }
 
             double LinkedNoteButtonWidth(bool isTodoMultiline, string label)
@@ -663,7 +730,7 @@ public sealed partial class PaperWindow
                     return legacyWidth;
                 }
 
-                var measuredWidth = MeasureCapsuleTextWidth(label, metrics.LinkedNoteNameFontSize, FontWeights.SemiBold, AppTypography.UiFontFamily) + 10;
+                var measuredWidth = MeasureCapsuleTextWidth(label, metrics.LinkedNoteNameFontSize, FontWeights.SemiBold, AppTypography.UiFontFamily) + scriptIconOffset + 10;
                 return Math.Max(legacyWidth, Math.Ceiling(measuredWidth));
             }
 
@@ -671,7 +738,7 @@ public sealed partial class PaperWindow
             {
                 if (allowLongLinkedNoteTitle)
                 {
-                    return Math.Max(1, buttonWidth - 6);
+                    return Math.Max(1, buttonWidth - scriptIconOffset - 6);
                 }
 
                 return LegacyLinkedNoteTextMaxWidth(isTodoMultiline);
@@ -679,34 +746,73 @@ public sealed partial class PaperWindow
 
             var linkedNoteButtonText = showLinkedNoteName
                 ? LinkedNoteButtonLabel(isTodoMultiline: false)
-                : runLinkedScriptOnClick ? "⚡" : "\uE71B";
+                : "";
             var multilineLinkedNoteButtonText = showLinkedNoteName
                 ? LinkedNoteButtonLabel(isTodoMultiline: true)
-                : linkedNoteButtonText;
+                : "";
             var linkedNoteButtonWidth = showLinkedNoteName
                 ? Math.Max(
                     LinkedNoteButtonWidth(isTodoMultiline: false, linkedNoteButtonText),
                     LinkedNoteButtonWidth(isTodoMultiline: true, multilineLinkedNoteButtonText))
                 : Math.Max(23, metrics.CheckColumnWidth);
-            var linkGlyph = new TextBlock
+
+            var initialLinkBrush = linkedNoteActive ? LinkedNoteActiveTextBrush : WeakTextBrush;
+            Viewbox? linkIconView = null;
+            TextBlock? linkGlyph = null;
+            UIElement linkContent;
+
+            if (!showLinkedNoteName)
             {
-                Text = linkedNoteButtonText,
-                Foreground = linkedNoteActive ? LinkedNoteActiveTextBrush : WeakTextBrush,
-                Opacity = linkedNoteActive ? 1.0 : 0.72,
-                FontFamily = showLinkedNoteName
-                    ? AppTypography.UiFontFamily
-                    : runLinkedScriptOnClick ? new FontFamily("Segoe UI Symbol") : new FontFamily("Segoe MDL2 Assets"),
-                FontSize = showLinkedNoteName
-                    ? metrics.LinkedNoteNameFontSize
-                    : runLinkedScriptOnClick ? metrics.LinkedNoteIconFontSize + 1 : metrics.LinkedNoteIconFontSize,
-                FontWeight = FontWeights.SemiBold,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.NoWrap,
-                LineHeight = showLinkedNoteName ? metrics.LinkedNoteNameFontSize + 1 : double.NaN,
-                MaxWidth = showLinkedNoteName ? LinkedNoteTextMaxWidth(isTodoMultiline: false, linkedNoteButtonWidth) : double.PositiveInfinity
-            };
+                linkIconView = PaperIcons.Create(
+                    runLinkedScriptOnClick ? PaperIconGlyph.Lightning : PaperIconGlyph.LinkChain,
+                    Math.Max(11.5, metrics.LinkedNoteIconFontSize),
+                    initialLinkBrush);
+                linkIconView.Opacity = linkedNoteActive ? 1.0 : 0.72;
+                linkIconView.HorizontalAlignment = HorizontalAlignment.Center;
+                linkIconView.VerticalAlignment = VerticalAlignment.Center;
+                linkContent = linkIconView;
+            }
+            else
+            {
+                linkGlyph = new TextBlock
+                {
+                    Text = linkedNoteButtonText,
+                    Foreground = initialLinkBrush,
+                    Opacity = linkedNoteActive ? 1.0 : 0.72,
+                    FontFamily = AppTypography.UiFontFamily,
+                    FontSize = metrics.LinkedNoteNameFontSize,
+                    FontWeight = FontWeights.SemiBold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextAlignment = TextAlignment.Center,
+                    TextWrapping = TextWrapping.NoWrap,
+                    LineHeight = metrics.LinkedNoteNameFontSize + 1,
+                    MaxWidth = LinkedNoteTextMaxWidth(isTodoMultiline: false, linkedNoteButtonWidth)
+                };
+
+                if (runLinkedScriptOnClick)
+                {
+                    linkIconView = PaperIcons.Create(
+                        PaperIconGlyph.Lightning,
+                        Math.Max(10.5, metrics.LinkedNoteNameFontSize - 0.5),
+                        initialLinkBrush);
+                    linkIconView.Opacity = linkedNoteActive ? 1.0 : 0.72;
+                    linkIconView.Margin = new Thickness(0, 0, 2.5, 0);
+                    linkIconView.VerticalAlignment = VerticalAlignment.Center;
+                    var badgeRow = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Children = { linkIconView, linkGlyph }
+                    };
+                    linkContent = badgeRow;
+                }
+                else
+                {
+                    linkContent = linkGlyph;
+                }
+            }
 
             var linkButton = new Border
             {
@@ -723,7 +829,7 @@ public sealed partial class PaperWindow
                 ToolTip = runLinkedScriptOnClick
                     ? Strings.Format("ToolTipRunLinkedScriptCapsule", linkedNoteTitle)
                     : Strings.Format("ToolTipOpenLinkedNote", linkedNoteTitle),
-                Child = linkGlyph
+                Child = linkContent
             };
 
             bool? lastLinkedNoteNameMultiline = null;
@@ -732,7 +838,7 @@ public sealed partial class PaperWindow
             void UpdateLinkedNoteNameLayout()
             {
                 linkedNoteNameLayoutQueued = false;
-                if (!showLinkedNoteName)
+                if (!showLinkedNoteName || linkGlyph == null)
                 {
                     return;
                 }
@@ -773,17 +879,29 @@ public sealed partial class PaperWindow
                 QueueLinkedNoteNameLayoutUpdate();
             }
 
-            linkButton.MouseEnter += (_, _) =>
+            void ApplyLinkVisualState(bool hovered)
             {
-                linkButton.Background = linkedNoteActive ? LinkedNoteMediumBgBrush : LinkedNoteLightBgBrush;
-                linkGlyph.Foreground = linkedNoteActive ? LinkedNoteActiveTextBrush : TextBrush;
-                linkGlyph.Opacity = 1.0;
-            };
+                var fg = linkedNoteActive ? LinkedNoteActiveTextBrush : (hovered ? TextBrush : WeakTextBrush);
+                var op = linkedNoteActive || hovered ? 1.0 : 0.72;
+                linkButton.Background = linkedNoteActive
+                    ? (hovered ? LinkedNoteMediumBgBrush : LinkedNoteLightBgBrush)
+                    : (hovered ? LinkedNoteLightBgBrush : LinkedNoteNormalBgBrush);
+                if (linkGlyph != null)
+                {
+                    linkGlyph.Foreground = fg;
+                    linkGlyph.Opacity = op;
+                }
+                if (linkIconView != null)
+                {
+                    PaperIcons.SetBrush(linkIconView, fg);
+                    linkIconView.Opacity = op;
+                }
+            }
+
+            linkButton.MouseEnter += (_, _) => ApplyLinkVisualState(true);
             linkButton.MouseLeave += (_, _) =>
             {
-                linkButton.Background = linkedNoteActive ? LinkedNoteLightBgBrush : LinkedNoteNormalBgBrush;
-                linkGlyph.Foreground = linkedNoteActive ? LinkedNoteActiveTextBrush : WeakTextBrush;
-                linkGlyph.Opacity = linkedNoteActive ? 1.0 : 0.7;
+                ApplyLinkVisualState(false);
                 linkButton.Opacity = 1.0;
             };
             linkButton.MouseLeftButtonDown += (_, e) =>
@@ -805,13 +923,7 @@ public sealed partial class PaperWindow
             _todoLinkedPresentationRefreshers[item.Id] = () =>
             {
                 linkedNoteActive = _controller.IsLinkedNoteShown(item.LinkedNoteId);
-                var hovered = linkButton.IsMouseOver;
-                linkButton.Background = linkedNoteActive
-                    ? (hovered ? LinkedNoteMediumBgBrush : LinkedNoteLightBgBrush)
-                    : (hovered ? LinkedNoteLightBgBrush : LinkedNoteNormalBgBrush);
-                linkGlyph.Foreground = linkedNoteActive ? LinkedNoteActiveTextBrush
-                    : (hovered ? TextBrush : WeakTextBrush);
-                linkGlyph.Opacity = linkedNoteActive || hovered ? 1.0 : 0.7;
+                ApplyLinkVisualState(linkButton.IsMouseOver);
             };
 
             Grid.SetColumn(linkButton, 2);
@@ -824,16 +936,13 @@ public sealed partial class PaperWindow
             grid.Children.Add(pathButton);
         }
 
-        var handleGlyph = new TextBlock
-        {
-            Text = "≡",
-            Foreground = WeakTextBrush,
-            Opacity = 0.48,
-            FontSize = Math.Max(AppTypography.Scale(11), metrics.TextFontSize - AppTypography.Scale(1)),
-            FontFamily = AppTypography.SymbolFontFamily,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var handleGlyph = PaperIcons.Create(
+            PaperIconGlyph.DragGrip,
+            Math.Max(11.5, metrics.TextFontSize - 1.5),
+            WeakTextBrush);
+        handleGlyph.Opacity = 0.48;
+        handleGlyph.HorizontalAlignment = HorizontalAlignment.Center;
+        handleGlyph.VerticalAlignment = VerticalAlignment.Center;
 
         var handle = new Border
         {
@@ -878,15 +987,15 @@ public sealed partial class PaperWindow
         _todoRows.Add(row);
 
         // 新增动画：只对新建的项播放动画
-        if (_controller.State.EnableAnimations && isNewItem)
+        if (AnimationHelper.IsEnabled && isNewItem)
         {
             row.Opacity = 0;
-            AnimationHelper.GetTranslateTransform(row).Y = -20;
+            AnimationHelper.GetTranslateTransform(row).Y = -14;
 
             Dispatcher.InvokeAsync(() =>
             {
-                AnimationHelper.FadeIn(row, 250);
-                AnimationHelper.TranslateTo(row, 0, 0, 250, AnimationHelper.SmoothEase);
+                AnimationHelper.FadeIn(row, 210);
+                AnimationHelper.TranslateTo(row, 0, 0, 210, AnimationHelper.PrimaryEase);
             }, System.Windows.Threading.DispatcherPriority.Render);
         }
 
@@ -1020,7 +1129,7 @@ public sealed partial class PaperWindow
         RebuildTodoRows(focusItem.Id);
 
         // 粘贴多行时的错峰动画
-        if (_controller.State.EnableAnimations && newItems.Count > 1)
+        if (AnimationHelper.IsEnabled && newItems.Count > 1)
         {
             var animationGeneration = _todoRowsGeneration;
             for (int i = 0; i < Math.Min(newItems.Count, 15); i++)
@@ -1174,7 +1283,8 @@ public sealed partial class PaperWindow
             .ToList();
 
         // 删除动画
-        if (_controller.State.EnableAnimations)
+        var removeAnimMs = AnimationHelper.ScaleDurationMs(185, 40);
+        if (removeAnimMs > 0)
         {
             var row = _todoRows.FirstOrDefault(r => (string)r.Tag == itemId);
             if (row != null)
@@ -1196,8 +1306,8 @@ public sealed partial class PaperWindow
                 var animationGeneration = _todoRowsGeneration;
                 row.IsHitTestVisible = false;
                 AnimationHelper.EnsureTransform(row);
-                var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(200));
-                var slideOut = new System.Windows.Media.Animation.DoubleAnimation(0, 30, TimeSpan.FromMilliseconds(200))
+                var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(removeAnimMs));
+                var slideOut = new System.Windows.Media.Animation.DoubleAnimation(0, 24, TimeSpan.FromMilliseconds(removeAnimMs))
                 {
                     EasingFunction = AnimationHelper.QuickEase
                 };
@@ -1279,7 +1389,8 @@ public sealed partial class PaperWindow
         RefreshCapsuleEligibilityForLinkedNotes(removedLinkedNoteIds);
 
         // 批量消失动画
-        if (_controller.State.EnableAnimations && completedItems.Count > 0)
+        var clearAnimMs = AnimationHelper.ScaleDurationMs(175, 40);
+        if (clearAnimMs > 0 && completedItems.Count > 0)
         {
             var animatedRows = completedItems
                 .Take(15)
@@ -1295,7 +1406,7 @@ public sealed partial class PaperWindow
                 {
                     var row = animatedRows[i];
                     row.IsHitTestVisible = false;
-                    var delay = i * 30;
+                    var delay = i * 25;
                     void StartRowAnimation()
                     {
                         if (clearDoneGeneration != _clearDoneGeneration ||
@@ -1305,8 +1416,8 @@ public sealed partial class PaperWindow
                             return;
                         }
 
-                        var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(180));
-                        var slideOut = new System.Windows.Media.Animation.DoubleAnimation(0, 20, TimeSpan.FromMilliseconds(180))
+                        var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(clearAnimMs));
+                        var slideOut = new System.Windows.Media.Animation.DoubleAnimation(0, 18, TimeSpan.FromMilliseconds(clearAnimMs))
                         {
                             EasingFunction = AnimationHelper.QuickEase
                         };
@@ -2173,6 +2284,12 @@ public sealed partial class PaperWindow
             {
                 command.Execute(null, titleEditBox);
             }
+            e.Handled = true;
+            return;
+        }
+
+        if (TryHandleNoteSearchPreviewKeyDown(e))
+        {
             e.Handled = true;
             return;
         }

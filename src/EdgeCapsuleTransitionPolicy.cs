@@ -33,9 +33,19 @@ internal static class EdgeCapsuleTransitionPolicy
             return null;
         }
 
-        var durationMilliseconds = motion.Kind == EdgeCapsuleMotionKind.Preserve
+        if (!AnimationHelper.IsEnabled)
+        {
+            return null;
+        }
+
+        var rawDurationMilliseconds = motion.Kind == EdgeCapsuleMotionKind.Preserve
             ? EdgeCapsuleLayout.SlotMoveMilliseconds
             : Math.Max(1, motion.DurationMilliseconds);
+        var durationMilliseconds = AnimationHelper.ScaleDurationMs(rawDurationMilliseconds, 35);
+        if (durationMilliseconds <= 0)
+        {
+            return null;
+        }
         var durationTicks = Math.Max(
             1,
             (long)Math.Round(timestampFrequency * durationMilliseconds / 1000.0));

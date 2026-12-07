@@ -94,6 +94,9 @@ Error: {0}</value>
   <data name="MarkdownRenderOff" xml:space="preserve">
     <value>Off</value>
   </data>
+  <data name="FullscreenTopmostModeConceal" xml:space="preserve">
+    <value>Smart conceal</value>
+  </data>
   <data name="FullscreenTopmostModeAvoid" xml:space="preserve">
     <value>Avoid</value>
   </data>
@@ -203,7 +206,7 @@ Error: {0}</value>
     <value>Cannot paste</value>
   </data>
   <data name="NotePasteRejectedMessage" xml:space="preserve">
-    <value>Nothing was inserted because the paste exceeds 30,000 characters, 6,000 characters on one line, or the note limit of 100,000 characters.</value>
+    <value>Nothing was inserted because the paste exceeds {0:N0} characters, {1:N0} characters on one line, or the note limit of {2:N0} characters.</value>
   </data>
   <data name="ImageStoreUnavailable" xml:space="preserve">
     <value>The image data file could not be loaded. To avoid overwriting existing images, image writes are disabled.</value>
@@ -326,7 +329,7 @@ Error: {0}</value>
     <value>{0} {1} · {2}</value>
   </data>
   <data name="PaperLimitMessage" xml:space="preserve">
-    <value>You have reached the 100-paper limit.&#x0A;Delete papers you no longer need before creating more.</value>
+    <value>You have reached the 200-paper limit.&#x0A;Delete papers you no longer need before creating more.</value>
   </data>
   <data name="PaperLimitTitle" xml:space="preserve">
     <value>Paper limit reached</value>
@@ -470,7 +473,7 @@ Error: {0}</value>
     <value>Markdown display</value>
   </data>
   <data name="SettingsFullscreenTopmostMode" xml:space="preserve">
-    <value>Yield to fullscreen</value>
+    <value>Fullscreen behavior</value>
   </data>
   <data name="SettingsTodoVisualSize" xml:space="preserve">
     <value>Todo size</value>
@@ -566,8 +569,10 @@ Place both papertodo and PaperTodo_Bold (.ttf/.otf).</value>
 Enhanced: nicer headings, lists, and emphasis.</value>
   </data>
   <data name="TipFullscreenTopmostMode" xml:space="preserve">
-    <value>When video, games, or other fullscreen apps are detected, papers and edge capsules can step aside.
-“Stay on top” keeps them always visible.</value>
+    <value>When games, video, or other fullscreen apps are detected:
+“Smart conceal” stays topmost and tucks edge capsules into a thin edge strip until your cursor approaches;
+“Stay on top” keeps everything visible above fullscreen;
+“Avoid” yields behind fullscreen apps.</value>
   </data>
   <data name="TipTodoVisualSize" xml:space="preserve">
     <value>Todo text, row height, and spacing.</value>
@@ -1028,5 +1033,283 @@ When off, open at the docked edge or remembered position.</value>
   </data>
   <data name="TipCompactMasterCapsule" xml:space="preserve">
     <value>Show only the expand/collapse arrow and reduce the master capsule width. Disable to restore its original label and count.</value>
+  </data>
+  <data name="SettingsAllowDeepCapsuleCrossEdgeDrag" xml:space="preserve">
+    <value>Allow dragging edge capsules across sides/screens</value>
+  </data>
+  <data name="TipAllowDeepCapsuleCrossEdgeDrag" xml:space="preserve">
+    <value>When enabled, dragging an edge capsule inward past the threshold detaches it as a semi-transparent floating pill that can be dropped on the opposite screen edge or another monitor; releasing without crossing snaps it back smoothly.</value>
+  </data>
+  <data name="SettingsEnableNoteLinkClick" xml:space="preserve">
+    <value>Allow clicking links in notes</value>
+  </data>
+  <data name="TipEnableNoteLinkClick" xml:space="preserve">
+    <value>When enabled, clicking a link in note preview (or Ctrl+click while editing) opens it in your browser. Disable to prevent accidental link clicks.</value>
+  </data>
+  <data name="DefaultSavedPaperTagPendingSend" xml:space="preserve">
+    <value>待发</value>
+  </data>
+  <data name="TopBarAddTagBadge" xml:space="preserve">
+    <value>+ Tag</value>
+  </data>
+  <data name="ToolTipPaperTagEmpty" xml:space="preserve">
+    <value>Click to add or manage paper tags</value>
+  </data>
+  <data name="ToolTipPaperTagActive" xml:space="preserve">
+    <value>Tag: {0} (Click to switch/manage, middle-click to clear)</value>
+  </data>
+  <data name="MenuTagSection" xml:space="preserve">
+    <value>Tag</value>
+  </data>
+  <data name="MenuTagSectionCurrent" xml:space="preserve">
+    <value>Tag: {0}</value>
+  </data>
+  <data name="MenuClearPaperTag" xml:space="preserve">
+    <value>Clear current tag</value>
+  </data>
+  <data name="MenuManagePaperTags" xml:space="preserve">
+    <value>+ New / manage tags…</value>
+  </data>
+  <data name="TagDialogTitle" xml:space="preserve">
+    <value>Paper &amp; Capsule Tags</value>
+  </data>
+  <data name="TagDialogSubtitle" xml:space="preserve">
+    <value>Saved tags persist across restarts and can be applied to any paper or edge capsule with one click.</value>
+  </data>
+  <data name="TagDialogInputHint" xml:space="preserve">
+    <value>Enter tag name (e.g. Pending, Urgent)</value>
+  </data>
+  <data name="TagDialogAddAndApply" xml:space="preserve">
+    <value>Add &amp; apply</value>
+  </data>
+  <data name="TagDialogSavedSection" xml:space="preserve">
+    <value>Saved tags (click to apply, × to delete)</value>
+  </data>
+  <data name="TagDialogNoSavedTags" xml:space="preserve">
+    <value>No saved tags yet. Enter a name above to create one.</value>
+  </data>
+  <data name="TagDialogDeleteSavedTagToolTip" xml:space="preserve">
+    <value>Remove "{0}" from saved tags</value>
+  </data>
+  <data name="CommonDone" xml:space="preserve">
+    <value>Done</value>
+  </data>
+  <data name="MenuFindInNote" xml:space="preserve">
+    <value>Find… (Ctrl+F)</value>
+  </data>
+  <data name="NoteSearchPlaceholder" xml:space="preserve">
+    <value>Find in note…</value>
+  </data>
+  <data name="NoteSearchCountFormat" xml:space="preserve">
+    <value>{0}/{1}</value>
+  </data>
+  <data name="NoteSearchNoMatches" xml:space="preserve">
+    <value>0/0</value>
+  </data>
+  <data name="ToolTipNoteSearchNoMatches" xml:space="preserve">
+    <value>No matches found</value>
+  </data>
+  <data name="ToolTipNoteSearchMatchCase" xml:space="preserve">
+    <value>Match case</value>
+  </data>
+  <data name="ToolTipNoteSearchPrevious" xml:space="preserve">
+    <value>Previous match (Shift+Enter / Shift+F3)</value>
+  </data>
+  <data name="ToolTipNoteSearchNext" xml:space="preserve">
+    <value>Next match (Enter / F3)</value>
+  </data>
+  <data name="ToolTipNoteSearchClose" xml:space="preserve">
+    <value>Close find bar (Esc)</value>
+  </data>
+  <data name="SettingsFullscreenStripOpacity" xml:space="preserve">
+    <value>Fullscreen strip opacity</value>
+  </data>
+  <data name="TipFullscreenStripOpacity" xml:space="preserve">
+    <value>Idle visibility of the thin edge strip during Smart conceal (0%–100%).
+At 0%, the strip is completely invisible while idle and still wakes when the cursor nears the edge.</value>
+  </data>
+  <data name="FullscreenStripInvisibleValue" xml:space="preserve">
+    <value>0% (Invisible)</value>
+  </data>
+  <data name="SettingsFullscreenTaskbarGuard" xml:space="preserve">
+    <value>Prevent taskbar popup in fullscreen</value>
+  </data>
+  <data name="TipFullscreenTaskbarGuard" xml:space="preserve">
+    <value>On a monitor with a fullscreen app, hovering, expanding, dragging, or checking todos keeps focus on the fullscreen app. Typing in a paper on that monitor keeps only that monitor's taskbar behind the fullscreen window without affecting other displays or window layouts.</value>
+  </data>
+  <data name="SettingsMotionLevel" xml:space="preserve">
+    <value>Motion level</value>
+  </data>
+  <data name="TipMotionLevel" xml:space="preserve">
+    <value>Adjust transition animations across papers and capsules:
+“Rich” adds gentle spring and breathing glow;
+“Standard” keeps crisp, smooth transitions;
+“Subtle” uses short fades only;
+“Off” switches immediately.</value>
+  </data>
+  <data name="MotionLevelRich" xml:space="preserve">
+    <value>Rich</value>
+  </data>
+  <data name="MotionLevelStandard" xml:space="preserve">
+    <value>Standard</value>
+  </data>
+  <data name="MotionLevelSubtle" xml:space="preserve">
+    <value>Subtle</value>
+  </data>
+  <data name="MotionLevelOff" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="CapsuleScrollHintSuffix" xml:space="preserve">
+    <value> (Scroll wheel)</value>
+  </data>
+  <data name="SettingsEmptyCapsuleVisualMode" xml:space="preserve">
+    <value>Empty paper capsule style</value>
+  </data>
+  <data name="TipEmptyCapsuleVisualMode" xml:space="preserve">
+    <value>Distinguish empty paper capsules from filled ones using surface treatment, dashed borders, and blank-page icons without adding extra badges. Hovering or expanding restores full clarity.</value>
+  </data>
+  <data name="EmptyCapsuleVisualModeOff" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="EmptyCapsuleVisualModeMist" xml:space="preserve">
+    <value>Soft Mist</value>
+  </data>
+  <data name="EmptyCapsuleVisualModeDashed" xml:space="preserve">
+    <value>Dashed</value>
+  </data>
+  <data name="MenuExport" xml:space="preserve">
+    <value>Export</value>
+  </data>
+  <data name="MenuExportCurrentMd" xml:space="preserve">
+    <value>Current paper (Markdown)</value>
+  </data>
+  <data name="MenuExportCurrentHtml" xml:space="preserve">
+    <value>Current paper (HTML)</value>
+  </data>
+  <data name="MenuExportAllNotesMd" xml:space="preserve">
+    <value>All notes (Markdown ZIP)</value>
+  </data>
+  <data name="MenuExportAllNotesHtml" xml:space="preserve">
+    <value>All notes (HTML ZIP)</value>
+  </data>
+  <data name="MenuExportAllTodosMd" xml:space="preserve">
+    <value>All todos (Markdown ZIP)</value>
+  </data>
+  <data name="MenuExportAllTodosHtml" xml:space="preserve">
+    <value>All todos (HTML ZIP)</value>
+  </data>
+  <data name="MenuExportAllPapersMd" xml:space="preserve">
+    <value>All papers (Markdown ZIP)</value>
+  </data>
+  <data name="MenuExportAllPapersHtml" xml:space="preserve">
+    <value>All papers (HTML ZIP)</value>
+  </data>
+  <data name="ExportSuccessMessage" xml:space="preserve">
+    <value>Exported: {0}</value>
+  </data>
+  <data name="ExportFailureTitle" xml:space="preserve">
+    <value>Export failed</value>
+  </data>
+  <data name="ExportEmptyScopeMessage" xml:space="preserve">
+    <value>No papers available to export in the selected scope.</value>
+  </data>
+  <data name="SettingsSync" xml:space="preserve">
+    <value>Sync</value>
+  </data>
+  <data name="SettingsSyncSectionPairing" xml:space="preserve">
+    <value>Mobile Bidirectional Sync &amp; Pairing</value>
+  </data>
+  <data name="SettingsSyncEnable" xml:space="preserve">
+    <value>Enable real-time mobile sync</value>
+  </data>
+  <data name="TipSyncEnable" xml:space="preserve">
+    <value>Syncs paper content and tags with the PaperTodo mobile app over end-to-end encryption without altering desktop window coordinates or collapse state.</value>
+  </data>
+  <data name="SettingsSyncArrivalMode" xml:space="preserve">
+    <value>New mobile papers on desktop</value>
+  </data>
+  <data name="TipSyncArrivalMode" xml:space="preserve">
+    <value>Controls how papers created on mobile appear on PC: silently docked as edge capsules by default without stealing focus.</value>
+  </data>
+  <data name="SyncArrivalEdgeCapsule" xml:space="preserve">
+    <value>Edge Capsule</value>
+  </data>
+  <data name="SyncArrivalHidden" xml:space="preserve">
+    <value>Hidden List</value>
+  </data>
+  <data name="SyncStatusDisabled" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="SyncStatusConnecting" xml:space="preserve">
+    <value>Connecting</value>
+  </data>
+  <data name="SyncStatusConnected" xml:space="preserve">
+    <value>Connected · Live</value>
+  </data>
+  <data name="SyncStatusReconnecting" xml:space="preserve">
+    <value>Reconnecting</value>
+  </data>
+  <data name="SyncStatusError" xml:space="preserve">
+    <value>Error</value>
+  </data>
+  <data name="SyncPaperSummary" xml:space="preserve">
+    <value>{0} papers · {1} in trash</value>
+  </data>
+  <data name="SyncQrHint" xml:space="preserve">
+    <value>Scan with PaperTodo Mobile or copy the pairing code below. Keys stay local and all traffic is end-to-end encrypted.</value>
+  </data>
+  <data name="SyncCopyPairingCode" xml:space="preserve">
+    <value>Copy pairing code</value>
+  </data>
+  <data name="SyncPastePairingCode" xml:space="preserve">
+    <value>Paste pairing code</value>
+  </data>
+  <data name="SyncNowButton" xml:space="preserve">
+    <value>Sync now</value>
+  </data>
+  <data name="SyncResetKeyButton" xml:space="preserve">
+    <value>Reset key</value>
+  </data>
+  <data name="SyncPairingCopied" xml:space="preserve">
+    <value>Encrypted pairing code copied to clipboard.</value>
+  </data>
+  <data name="SyncPairingImported" xml:space="preserve">
+    <value>Pairing code imported and sync started.</value>
+  </data>
+  <data name="SyncPairingInvalid" xml:space="preserve">
+    <value>Clipboard does not contain a valid PaperTodo pairing code.</value>
+  </data>
+  <data name="SettingsSyncDataSafety" xml:space="preserve">
+    <value>Automatic Tiered Backups</value>
+  </data>
+  <data name="SyncOpenBackupsButton" xml:space="preserve">
+    <value>Open backups folder</value>
+  </data>
+  <data name="SyncRunBackupNowButton" xml:space="preserve">
+    <value>Check backup now</value>
+  </data>
+  <data name="SyncBackupTriggered" xml:space="preserve">
+    <value>Tiered backup check started in PaperTodo-backups.</value>
+  </data>
+  <data name="SyncBackupExplain" xml:space="preserve">
+    <value>Checks every 10 minutes in the background and maintains up to 4 rolling ZIP snapshots (10 min, 6 hr, 3 day, 30 day) inside PaperTodo-backups.</value>
+  </data>
+  <data name="SettingsSyncTrashHeader" xml:space="preserve">
+    <value>Synced Trash (30 days · {0})</value>
+  </data>
+  <data name="SyncTrashEmpty" xml:space="preserve">
+    <value>Trash is empty. Papers deleted on any device are kept here for 30 days.</value>
+  </data>
+  <data name="SyncTrashRestore" xml:space="preserve">
+    <value>Restore</value>
+  </data>
+  <data name="SyncTrashPurge" xml:space="preserve">
+    <value>Purge</value>
+  </data>
+  <data name="SettingsSyncActivityHeader" xml:space="preserve">
+    <value>Recent Sync Activity</value>
+  </data>
+  <data name="SyncActivityNone" xml:space="preserve">
+    <value>No sync activity yet.</value>
   </data>
 </root>

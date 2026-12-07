@@ -106,6 +106,61 @@ public sealed class NoteImageStore : IDisposable
         }
     }
 
+    public bool TryReadImageBytes(string imageId, out NoteImageAsset asset, out byte[] bytes)
+    {
+        asset = null!;
+        bytes = Array.Empty<byte>();
+        if (string.IsNullOrWhiteSpace(imageId))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed || !_images.TryGetValue(imageId, out var found))
+            {
+                return false;
+            }
+
+            if (!TryReadImageBytesLocked(found, out var raw))
+            {
+                return false;
+            }
+
+            asset = found;
+            bytes = raw;
+            return true;
+        }
+    }
+
+    public bool TryCopySnapshotTo(string destinationFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(destinationFilePath))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed || !File.Exists(FilePath))
+            {
+                return false;
+            }
+
+            try
+            {
+                using var src = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var dst = new FileStream(destinationFilePath, FileMode.Create, FileAccess.Write, FileShare.None);
+                src.CopyTo(dst);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
     public bool IsImageCorrupted(string imageId)
     {
         lock (_gate)

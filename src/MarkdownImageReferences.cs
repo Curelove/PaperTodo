@@ -141,7 +141,9 @@ public static class MarkdownImageReferences
 
     public static IEnumerable<MarkdownImageReference> Enumerate(string? markdown)
     {
-        if (string.IsNullOrEmpty(markdown))
+        if (string.IsNullOrEmpty(markdown) ||
+            markdown.IndexOf("![", StringComparison.Ordinal) < 0 ||
+            markdown.IndexOf(UriPrefix, StringComparison.Ordinal) < 0)
         {
             yield break;
         }
@@ -156,16 +158,17 @@ public static class MarkdownImageReferences
                 lineEnd++;
             }
 
-            var line = markdown[lineStart..lineEnd];
+            var lineSpan = markdown.AsSpan(lineStart, lineEnd - lineStart);
             var fenceKind = MarkdownFencedCodeScanner.ClassifyLine(
-                line,
+                lineSpan,
                 fencedCodeState,
                 out var nextFencedCodeState);
             var wasInsideFencedCodeBlock = fencedCodeState.IsInside;
             fencedCodeState = nextFencedCodeState;
             if (fenceKind == MarkdownFenceLineKind.None &&
                 !wasInsideFencedCodeBlock &&
-                TryParseReferenceLine(line, out var reference))
+                lineSpan.TrimStart().StartsWith("![", StringComparison.Ordinal) &&
+                TryParseReferenceLine(markdown[lineStart..lineEnd], out var reference))
             {
                 yield return reference with
                 {

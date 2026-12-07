@@ -43,6 +43,7 @@ public sealed partial class AppController : IDisposable
     private readonly DispatcherTimer _forceSaveTimer;
     private readonly DispatcherTimer _topmostRefreshTimer;
     private readonly DispatcherTimer _fullscreenEventDebounceTimer;
+    private readonly DispatcherTimer _fullscreenProximityTimer;
     private readonly DispatcherTimer _displayMetricsRefreshTimer;
     private bool _hasPendingDirty;
 
@@ -59,6 +60,9 @@ public sealed partial class AppController : IDisposable
     private CheckBox? _settingsRememberDeepCapsuleExpandedPositionCheckBox;
     private CheckBox? _settingsCollapseExpandedDeepCapsuleOnClickCheckBox;
     private CheckBox? _settingsCapsuleCollapseAllCheckBox;
+    private CheckBox? _settingsAllowDeepCapsuleCrossEdgeDragCheckBox;
+    private FrameworkElement? _settingsEmptyCapsuleModeLabel;
+    private FrameworkElement? _settingsEmptyCapsuleModeSelector;
     private AppLifecycleState _lifecycleState = AppLifecycleState.Running;
     private bool _suppressDirty;
     private bool _hasShownSaveFailure;
@@ -69,6 +73,7 @@ public sealed partial class AppController : IDisposable
     private bool _isPreparingStartupEdgeCapsules;
     private int _paperSurfaceRestoreGeneration;
     private int _startupShellPrewarmGeneration;
+    private bool _sharedNoteRuntimeWarmedUp;
     private long _saveVersion;
     private long _stateRevision;
     private readonly Dictionary<string, int> _visibilityAnimationVersions = new();
@@ -86,6 +91,14 @@ public sealed partial class AppController : IDisposable
     private readonly HashSet<string> _deepCapsuleContextMenuOwners = new(StringComparer.Ordinal);
     // One master pill per docked-capsule queue, keyed by QueueKey(monitorDevice, edge).
     private readonly Dictionary<string, MasterCapsuleWindow> _masterCapsules = new();
+    private readonly Dictionary<string, IntPtr> _fullscreenMonitors = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FullscreenEdgeStripWindow> _fullscreenEdgeStrips = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _fullscreenProximityAwakeQueues = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _fullscreenSeamDwellStartedTicks = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _fullscreenHoldLastInsideTicks = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, double> _queueScrollOffsetsDip = new(StringComparer.Ordinal);
+    private readonly HashSet<PaperWindow> _fullscreenTypingWindows = new();
+    private bool _pulseFullscreenStripOnNextSync;
 
     private static Brush TrayPaperBrush => Theme.PaperBrush;
     private static Brush TrayBorderBrush => Theme.PaperBorderBrush;
@@ -99,8 +112,128 @@ public sealed partial class AppController : IDisposable
     public NoteImageStore ImageStore => _imageStore;
     internal bool IsRunning => _lifecycleState == AppLifecycleState.Running;
     public bool SuppressDeepCapsuleTopmostForContextMenu => _deepCapsuleContextMenuOwners.Count > 0;
-    private bool ShouldAvoidFullscreenTopmost => FullscreenTopmostModes.Normalize(State.FullscreenTopmostMode) == FullscreenTopmostModes.Avoid;
+    private string EffectiveFullscreenMode => FullscreenTopmostModes.Normalize(State.FullscreenTopmostMode);
+    private bool IsConcealFullscreenMode => EffectiveFullscreenMode == FullscreenTopmostModes.Conceal;
+    private bool ShouldAvoidFullscreenTopmost => EffectiveFullscreenMode == FullscreenTopmostModes.Avoid;
+    internal bool HasAnyFullscreenMonitor => _fullscreenMonitors.Count > 0;
     private bool IsExiting => _lifecycleState != AppLifecycleState.Running;
+
+    internal bool IsMonitorFullscreen(string? monitorDeviceName)
+    {
+        if (_fullscreenMonitors.Count == 0)
+        {
+            return false;
+        }
+
+        var key = LiveQueueMonitorDeviceName(monitorDeviceName ?? "");
+        return _fullscreenMonitors.ContainsKey(key);
+    }
+
+    internal bool IsWindowOnFullscreenMonitor(Window? window)
+    {
+        if (_fullscreenMonitors.Count == 0 || window == null)
+        {
+            return false;
+        }
+
+        return WindowWorkAreaHelper.TryGetMonitorDeviceName(window, out var deviceName) &&
+            IsMonitorFullscreen(deviceName);
+    }
+
+    internal bool IsRectOnFullscreenMonitor(Rect dipRect)
+    {
+        if (_fullscreenMonitors.Count == 0 || dipRect.IsEmpty)
+        {
+            return false;
+        }
+
+        return WindowWorkAreaHelper.TryGetMonitorDeviceNameForDipRect(dipRect, out var deviceName) &&
+            IsMonitorFullscreen(deviceName);
+    }
+
+    internal bool TryGetFullscreenTargetForWindow(
+        Window? window,
+        out string monitorKey,
+        out IntPtr fullscreenHwnd)
+    {
+        monitorKey = "";
+        fullscreenHwnd = IntPtr.Zero;
+        if (_fullscreenMonitors.Count == 0 || window == null)
+        {
+            return false;
+        }
+
+        if (!WindowWorkAreaHelper.TryGetMonitorDeviceName(window, out var deviceName))
+        {
+            return false;
+        }
+
+        var key = LiveQueueMonitorDeviceName(deviceName);
+        if (!_fullscreenMonitors.TryGetValue(key, out fullscreenHwnd) || fullscreenHwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        monitorKey = key;
+        return true;
+    }
+
+    internal bool ShouldGuardWindowActivationForFullscreen(Window? window)
+    {
+        return State.FullscreenTaskbarGuard && IsWindowOnFullscreenMonitor(window);
+    }
+
+    internal bool IsFullscreenTypingWindow(PaperWindow window) =>
+        _fullscreenTypingWindows.Contains(window);
+
+    internal void EnterFullscreenTypingSession(PaperWindow window)
+    {
+        if (IsExiting || window.IsClosed)
+        {
+            return;
+        }
+
+        WindowNative.SetNoActivateStyle(window, noActivate: false);
+        if (!window.IsVisible || !State.FullscreenTaskbarGuard)
+        {
+            return;
+        }
+
+        if (!TryGetFullscreenTargetForWindow(window, out var monitorKey, out var fullscreenHwnd))
+        {
+            return;
+        }
+
+        var handle = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        if (handle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        _fullscreenTypingWindows.Add(window);
+        FullscreenTaskbarGuard.Acquire(handle, monitorKey, fullscreenHwnd);
+    }
+
+    internal void ExitFullscreenTypingSession(PaperWindow window)
+    {
+        var removed = _fullscreenTypingWindows.Remove(window);
+        var handle = window.IsClosed
+            ? IntPtr.Zero
+            : new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        if (handle != IntPtr.Zero)
+        {
+            FullscreenTaskbarGuard.Release(handle);
+        }
+        else if (removed && _fullscreenTypingWindows.Count == 0)
+        {
+            FullscreenTaskbarGuard.ReleaseAll();
+        }
+
+        if (!window.IsClosed)
+        {
+            window.SyncFullscreenActivationPolicy();
+        }
+    }
 
     internal IntPtr FullscreenAvoidanceWindowFor(Window? window)
     {
@@ -152,6 +285,7 @@ public sealed partial class AppController : IDisposable
     public AppController()
     {
         Current = this;
+        FullscreenTaskbarGuard.RecoverIfLeftActive();
         State = _store.Load();
         Theme.Invalidate();
         RefreshApplicationThemeResources();
@@ -199,7 +333,7 @@ public sealed partial class AppController : IDisposable
 
         _topmostRefreshTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromSeconds(1)
+            Interval = TimeSpan.FromMilliseconds(750)
         };
         _topmostRefreshTimer.Tick += (_, _) => RefreshTopmostForForegroundWindow();
 
@@ -210,11 +344,26 @@ public sealed partial class AppController : IDisposable
         _fullscreenEventDebounceTimer.Tick += (_, _) =>
         {
             _fullscreenEventDebounceTimer.Stop();
-            if (!IsExiting && ShouldAvoidFullscreenTopmost)
+            if (!IsExiting)
             {
                 var forceGlobalScan = Interlocked.Exchange(ref _fullscreenEventForceGlobalScan, 0) != 0;
                 RefreshTopmostForForegroundWindow(forceGlobalScan);
             }
+        };
+
+        _fullscreenProximityTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(75)
+        };
+        _fullscreenProximityTimer.Tick += (_, _) =>
+        {
+            if (IsExiting || _fullscreenMonitors.Count == 0 || !IsConcealFullscreenMode)
+            {
+                _fullscreenProximityTimer.Stop();
+                return;
+            }
+
+            UpdateFullscreenProximityState(animate: AnimationHelper.IsEnabled, pulseStripArrival: false);
         };
 
         _displayMetricsRefreshTimer = new DispatcherTimer
@@ -308,6 +457,8 @@ public sealed partial class AppController : IDisposable
         {
             SaveNow();
         }
+
+        StartCrossSyncIfEnabled();
     }
 
     private async Task RestorePaperSurfacesAsync(IReadOnlyList<PaperData> papersToRestore)
@@ -368,6 +519,19 @@ public sealed partial class AppController : IDisposable
             }
         }
 
+        var hasNonEdgePapersToShow = papersToRestore.Any(paper =>
+            !(paper.IsCollapsed &&
+              ShouldPrepareStartupEdgeCapsule(paper) &&
+              _windows.TryGetValue(paper.Id, out var existingCapsuleWindow) &&
+              existingCapsuleWindow.IsDeepCapsulePlaced));
+
+        if (!hasNonEdgePapersToShow && edgeCapsulesToPrepare.Count > 0)
+        {
+            _isPreparingStartupEdgeCapsules = false;
+            ScheduleSharedNoteRuntimeWarmup(papersToRestore);
+            return;
+        }
+
         var wasSuppressingDirtyForShow = _suppressDirty;
         var wasRestoringPapersForShow = _isRestoringStartupPapers;
         _suppressDirty = true;
@@ -375,6 +539,7 @@ public sealed partial class AppController : IDisposable
         _isRestoringStartupPapers = true;
         try
         {
+            var showedAdditionalPapers = false;
             foreach (var paper in papersToRestore)
             {
                 if (!paper.IsVisible || !State.Papers.Contains(paper))
@@ -391,12 +556,16 @@ public sealed partial class AppController : IDisposable
                 }
 
                 ShowPaper(paper, activate: ReferenceEquals(paper, activationPaper));
+                showedAdditionalPapers = true;
             }
 
             _isPreparingStartupEdgeCapsules = false;
-            ArrangeDeepCapsules(
-                animate: State.EnableAnimations,
-                flushInitialPresentations: true);
+            if (showedAdditionalPapers || edgeCapsulesToPrepare.Count == 0)
+            {
+                ArrangeDeepCapsules(
+                    animate: State.EnableAnimations,
+                    flushInitialPresentations: true);
+            }
         }
         finally
         {
@@ -407,7 +576,7 @@ public sealed partial class AppController : IDisposable
         }
 
         RefreshTrayMenu();
-        ScheduleStartupShellPrewarm(papersToRestore);
+        ScheduleSharedNoteRuntimeWarmup(papersToRestore);
     }
 
     private void ApplyInitialStartupVisibility(StartupCommandKind command)
@@ -439,73 +608,61 @@ public sealed partial class AppController : IDisposable
             (paper.IsCollapsed || State.ShowDeepCapsuleWhileExpanded);
     }
 
-    private void ScheduleStartupShellPrewarm(IEnumerable<PaperData> papers)
+    private void ScheduleSharedNoteRuntimeWarmup(IEnumerable<PaperData> papers)
     {
-        var pending = new Queue<(PaperData Paper, PaperWindow Window)>();
+        if (_sharedNoteRuntimeWarmedUp)
+        {
+            return;
+        }
+
+        var hasUnbuiltNote = false;
         foreach (var paper in papers)
         {
-            if (_windows.TryGetValue(paper.Id, out var window) &&
+            if (paper.Type == PaperTypes.Note &&
+                _windows.TryGetValue(paper.Id, out var window) &&
                 !window.IsClosed &&
                 !window.IsShellBuilt)
             {
-                pending.Enqueue((paper, window));
+                hasUnbuiltNote = true;
+                break;
             }
         }
-        if (pending.Count == 0)
+
+        if (!hasUnbuiltNote)
         {
             return;
         }
 
         var generation = ++_startupShellPrewarmGeneration;
-        void PrewarmNext()
-        {
-            if (generation != _startupShellPrewarmGeneration || IsExiting)
-            {
-                return;
-            }
-
-            while (pending.Count > 0)
-            {
-                var (paper, window) = pending.Dequeue();
-                if (!paper.IsVisible || window.IsClosed || window.IsShellBuilt)
-                {
-                    continue;
-                }
-
-                window.EnsureShellBuilt();
-                break;
-            }
-
-            if (pending.Count > 0)
-            {
-                Application.Current.Dispatcher.BeginInvoke(
-                    (Action)PrewarmNext,
-                    DispatcherPriority.ApplicationIdle);
-            }
-        }
-
-        Application.Current.Dispatcher.BeginInvoke(
-            (Action)PrewarmNext,
-            DispatcherPriority.ApplicationIdle);
-    }
-
-    private void ScheduleDeferredShellPrewarm(PaperData paper, PaperWindow window)
-    {
         Application.Current.Dispatcher.BeginInvoke(
             (Action)(() =>
             {
-                if (IsExiting ||
-                    !paper.IsVisible ||
-                    window.IsClosed ||
-                    window.IsShellBuilt)
+                if (generation != _startupShellPrewarmGeneration ||
+                    IsExiting ||
+                    _sharedNoteRuntimeWarmedUp)
                 {
                     return;
                 }
 
-                window.EnsureShellBuilt();
+                _sharedNoteRuntimeWarmedUp = true;
+                try
+                {
+                    // Warm up shared AvalonEdit & MarkdownTextBox static metadata once without
+                    // instantiating N full editor windows for collapsed capsules that stay closed.
+                    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(
+                        typeof(ICSharpCode.AvalonEdit.TextEditor).TypeHandle);
+                    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(
+                        typeof(MarkdownTextBox).TypeHandle);
+                }
+                catch
+                {
+                    // Warmup is best-effort only.
+                }
             }),
             DispatcherPriority.ApplicationIdle);
     }
+
+    public const int MaxPaperCount = 200;
 
     public PaperData? CreatePaper(string type, bool show = true, PaperData? sourcePaper = null)
     {
@@ -514,7 +671,7 @@ public sealed partial class AppController : IDisposable
             return null;
         }
 
-        if (State.Papers.Count >= 100)
+        if (State.Papers.Count >= MaxPaperCount)
         {
             ShowPaperLimitDialog();
             return null;
@@ -771,6 +928,123 @@ public sealed partial class AppController : IDisposable
     public string PaperCapsuleTitle(PaperData paper)
     {
         return PaperTitles.CapsuleText(paper, TitleNumberFor(paper));
+    }
+
+    public string PaperTooltipText(PaperData paper)
+    {
+        var title = PaperTitleText(paper);
+        var tag = PaperTitles.CleanTag(paper.Tag);
+        return string.IsNullOrEmpty(tag) ? title : $"[{tag}] {title}";
+    }
+
+    public void SetPaperTag(PaperData paper, string? tag)
+    {
+        var cleaned = PaperTitles.CleanTag(tag);
+        var addedToLibrary = false;
+        if (!string.IsNullOrEmpty(cleaned) &&
+            !State.SavedPaperTags.Contains(cleaned, StringComparer.Ordinal))
+        {
+            State.SavedPaperTags.Add(cleaned);
+            State.SavedPaperTagsInitialized = true;
+            addedToLibrary = true;
+        }
+
+        var paperChanged = !string.Equals(paper.Tag, cleaned, StringComparison.Ordinal);
+        if (!paperChanged && !addedToLibrary)
+        {
+            return;
+        }
+
+        paper.Tag = cleaned;
+        if (_windows.TryGetValue(paper.Id, out var window))
+        {
+            window.RefreshPaperTitle();
+        }
+        if (addedToLibrary)
+        {
+            RefreshAllPaperContextMenus();
+        }
+        RefreshTrayMenu();
+        MarkDirty();
+    }
+
+    public bool AddSavedPaperTag(string? tag, PaperData? applyToPaper = null)
+    {
+        var cleaned = PaperTitles.CleanTag(tag);
+        if (string.IsNullOrEmpty(cleaned))
+        {
+            return false;
+        }
+
+        var added = false;
+        if (!State.SavedPaperTags.Contains(cleaned, StringComparer.Ordinal))
+        {
+            State.SavedPaperTags.Add(cleaned);
+            State.SavedPaperTagsInitialized = true;
+            added = true;
+        }
+
+        if (applyToPaper != null)
+        {
+            SetPaperTag(applyToPaper, cleaned);
+            if (added)
+            {
+                RefreshAllPaperContextMenus();
+            }
+            return true;
+        }
+
+        if (added)
+        {
+            RefreshAllPaperContextMenus();
+            MarkDirty();
+        }
+        return true;
+    }
+
+    public bool RemoveSavedPaperTag(string? tag)
+    {
+        var cleaned = PaperTitles.CleanTag(tag);
+        if (string.IsNullOrEmpty(cleaned))
+        {
+            return false;
+        }
+
+        var removed = State.SavedPaperTags.RemoveAll(
+            existing => string.Equals(existing, cleaned, StringComparison.Ordinal)) > 0;
+        State.SavedPaperTagsInitialized = true;
+
+        var anyPaperCleared = false;
+        foreach (var paper in State.Papers)
+        {
+            if (string.Equals(paper.Tag, cleaned, StringComparison.Ordinal))
+            {
+                paper.Tag = "";
+                anyPaperCleared = true;
+                if (_windows.TryGetValue(paper.Id, out var window))
+                {
+                    window.RefreshPaperTitle();
+                }
+            }
+        }
+
+        if (!removed && !anyPaperCleared)
+        {
+            return false;
+        }
+
+        RefreshAllPaperContextMenus();
+        RefreshTrayMenu();
+        MarkDirty();
+        return true;
+    }
+
+    private void RefreshAllPaperContextMenus()
+    {
+        foreach (var window in _windows.Values)
+        {
+            window.RefreshTagMenusFromController();
+        }
     }
 
     public void UpdatePaperTitle(PaperData paper, string title)
@@ -1198,6 +1472,12 @@ public sealed partial class AppController : IDisposable
             case StartupCommandKind.NewNote:
                 CreatePaper(PaperTypes.Note, show: true);
                 break;
+            case StartupCommandKind.Settings:
+                ShowSettingsWindow(SettingsPage.General);
+                break;
+            case StartupCommandKind.SettingsVisual:
+                ShowSettingsWindow(SettingsPage.Visual);
+                break;
             case StartupCommandKind.Exit:
                 Exit();
                 break;
@@ -1322,16 +1602,30 @@ public sealed partial class AppController : IDisposable
                 window.Width = targetBounds.Width;
                 window.Height = targetBounds.Height;
             }
-            if (!snapTileBounds.HasValue && window.TryRestoreRememberedDeepCapsuleExpandedGeometry())
+            var restoredDeepCapsuleExpandedGeometry = !snapTileBounds.HasValue &&
+                window.TryRestoreRememberedDeepCapsuleExpandedGeometry();
+            if (restoredDeepCapsuleExpandedGeometry)
             {
                 snapTileBounds = null;
             }
             // To prevent a 1-frame DWM cache flash when a window's size changes while hidden,
             // we show it fully transparent first, then restore opacity after layout is complete.
-            double originalOpacity = window.Opacity;
-            window.ShowActivated = activate;
+            double originalOpacity = window.Opacity > 0.01 ? window.Opacity : 1.0;
+            var targetWindowRect = new Rect(
+                window.Left,
+                window.Top,
+                Math.Max(1.0, window.Width),
+                Math.Max(1.0, window.Height));
+            var targetOnFullscreenMonitor = IsWindowOnFullscreenMonitor(window) ||
+                IsRectOnFullscreenMonitor(targetWindowRect);
+            var suppressActivateForFullscreen = State.FullscreenTaskbarGuard && targetOnFullscreenMonitor;
+            window.ShowActivated = activate && !suppressActivateForFullscreen;
             window.Opacity = 0;
             window.Show();
+            if (restoredDeepCapsuleExpandedGeometry)
+            {
+                _ = window.TryRestoreRememberedDeepCapsuleExpandedGeometry();
+            }
 
             window.Dispatcher.InvokeAsync(() =>
             {
@@ -1349,24 +1643,34 @@ public sealed partial class AppController : IDisposable
                     window.RestoreSnapTilePresentation(snapTile);
                 }
 
-                // A retracted collapse-all capsule must stay at Opacity 0; restoring it here
-                // would un-hide it behind the master pill on restart.
-                if (window.IsCollapseAllRetracted)
+                // A retracted collapse-all capsule must stay at Opacity 0 only when this HWND
+                // is itself a collapsed non-deep capsule; expanded paper HWNDs must always restore opacity.
+                if (window.IsCollapseAllRetracted && paper.IsCollapsed && !State.UseDeepCapsuleMode)
                 {
                     return;
                 }
 
                 // 显示动画：淡入
-                if (State.EnableAnimations && originalOpacity > 0)
+                var fadeMs = AnimationHelper.ScaleDurationMs(200, 40);
+                if (fadeMs > 0 && originalOpacity > 0)
                 {
-                    var fadeIn = new System.Windows.Media.Animation.DoubleAnimation(0, originalOpacity, TimeSpan.FromMilliseconds(200))
+                    var fadeIn = new System.Windows.Media.Animation.DoubleAnimation(0, originalOpacity, TimeSpan.FromMilliseconds(fadeMs))
                     {
                         EasingFunction = AnimationHelper.QuickEase
+                    };
+                    fadeIn.Completed += (_, _) =>
+                    {
+                        if (!window.IsClosed && IsVisibilityAnimationCurrent(paper.Id, visibilityVersion))
+                        {
+                            window.BeginAnimation(Window.OpacityProperty, null);
+                            window.Opacity = originalOpacity;
+                        }
                     };
                     window.BeginAnimation(Window.OpacityProperty, fadeIn);
                 }
                 else
                 {
+                    window.BeginAnimation(Window.OpacityProperty, null);
                     window.Opacity = originalOpacity;
                 }
             }, System.Windows.Threading.DispatcherPriority.Render);
@@ -1375,10 +1679,20 @@ public sealed partial class AppController : IDisposable
         {
             window.HideMainWindowForDeepCapsuleMode();
         }
+        else if (!showAsDeepCapsuleOnly && window.IsVisible && !paper.IsCollapsed)
+        {
+            window.EnsureExpandedSurfaceGeometry();
+        }
 
-        if (activate && FullscreenAvoidanceWindowFor(window) == IntPtr.Zero && window.IsVisible)
+        var guardWindowActivation = ShouldGuardWindowActivationForFullscreen(window);
+        if (activate && !guardWindowActivation && FullscreenAvoidanceWindowFor(window) == IntPtr.Zero && window.IsVisible)
         {
             window.Activate();
+        }
+        else if (activate && guardWindowActivation && FullscreenAvoidanceWindowFor(window) == IntPtr.Zero && window.IsVisible)
+        {
+            window.RefreshEffectiveTopmost();
+            WindowNative.BringToFrontNoActivate(window);
         }
         if (!_isRestoringStartupPapers &&
             !_isRestoringRuntimePaperBatch &&
@@ -1392,7 +1706,7 @@ public sealed partial class AppController : IDisposable
             !window.IsShellBuilt &&
             !_isRestoringRuntimePaperBatch)
         {
-            ScheduleDeferredShellPrewarm(paper, window);
+            ScheduleSharedNoteRuntimeWarmup([paper]);
         }
         RefreshTrayMenu();
         if (!_suppressDirty)
@@ -1412,8 +1726,16 @@ public sealed partial class AppController : IDisposable
         }
 
         window.Topmost = true;
-        window.Activate();
-        window.Focus();
+        if (Current.ShouldGuardWindowActivationForFullscreen(window))
+        {
+            window.SyncFullscreenActivationPolicy();
+            WindowNative.BringToFrontNoActivate(window);
+        }
+        else
+        {
+            window.Activate();
+            window.Focus();
+        }
         window.Dispatcher.BeginInvoke(
             () =>
             {
@@ -1448,19 +1770,49 @@ public sealed partial class AppController : IDisposable
     {
         if (!_windows.TryGetValue(paper.Id, out var window) || !window.IsVisible)
         {
-            if (paper.IsVisible && window?.IsDeepCapsuleSlotVisible == true)
+            if (paper.IsVisible && window != null && (!paper.IsCollapsed || window.IsDeepCapsuleSlotVisible))
             {
                 ShowPaper(paper);
             }
             return;
         }
 
+        window.CancelPendingVisibilityTransitions();
         RestoreWindowIfMinimized(window);
         if (!paper.IsCollapsed)
         {
             window.EnsureExpandedSurfaceGeometry();
         }
         ForceWindowToFrontWithEmphasis(window, State);
+    }
+
+    internal bool IsActiveExpandedPaperWindowHandle(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        foreach (var (paperId, window) in _windows)
+        {
+            if (window.IsClosed || !window.IsVisible)
+            {
+                continue;
+            }
+
+            var paper = State.Papers.FirstOrDefault(p => p.Id == paperId);
+            if (paper is not { IsVisible: true, IsCollapsed: false })
+            {
+                continue;
+            }
+
+            if (new System.Windows.Interop.WindowInteropHelper(window).Handle == handle)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void RestoreWindowIfMinimized(Window window)
@@ -1478,12 +1830,6 @@ public sealed partial class AppController : IDisposable
             return;
         }
 
-        if (!ShouldAvoidFullscreenTopmost)
-        {
-            StopFullscreenAvoidanceRuntime(restoreTopmost: true);
-            return;
-        }
-
         _fullscreenForegroundWindowWatcher ??=
             new FullscreenForegroundWindowWatcher(QueueFullscreenForegroundRefresh);
         _lastFullscreenGlobalScanAt = DateTimeOffset.MinValue;
@@ -1495,12 +1841,20 @@ public sealed partial class AppController : IDisposable
     {
         _topmostRefreshTimer.Stop();
         _fullscreenEventDebounceTimer.Stop();
+        _fullscreenProximityTimer.Stop();
         _ = Interlocked.Exchange(ref _fullscreenEventForceGlobalScan, 0);
         _fullscreenForegroundWindowWatcher?.Dispose();
         _fullscreenForegroundWindowWatcher = null;
         _lastFullscreenGlobalScanAt = DateTimeOffset.MinValue;
         _fullscreenAvoidanceWindow = IntPtr.Zero;
         _fullscreenAvoidanceMonitorDeviceName = "";
+        _fullscreenMonitors.Clear();
+        _fullscreenProximityAwakeQueues.Clear();
+        _fullscreenSeamDwellStartedTicks.Clear();
+        _fullscreenHoldLastInsideTicks.Clear();
+        _fullscreenTypingWindows.Clear();
+        FullscreenTaskbarGuard.ReleaseAll();
+        DestroyAllFullscreenEdgeStrips();
 
         if (!restoreTopmost)
         {
@@ -1509,6 +1863,7 @@ public sealed partial class AppController : IDisposable
 
         foreach (var window in _windows.Values)
         {
+            window.SyncFullscreenActivationPolicy();
             window.RefreshEffectiveTopmost();
         }
         foreach (var m in _masterCapsules.Values)
@@ -1519,7 +1874,7 @@ public sealed partial class AppController : IDisposable
 
     private void QueueFullscreenForegroundRefresh(bool forceGlobalScan)
     {
-        if (IsExiting || !ShouldAvoidFullscreenTopmost)
+        if (IsExiting)
         {
             return;
         }
@@ -1543,7 +1898,7 @@ public sealed partial class AppController : IDisposable
 
     private void RestartFullscreenEventDebounce()
     {
-        if (IsExiting || !ShouldAvoidFullscreenTopmost)
+        if (IsExiting)
         {
             return;
         }
@@ -1552,8 +1907,54 @@ public sealed partial class AppController : IDisposable
         _fullscreenEventDebounceTimer.Start();
     }
 
+    private static bool FullscreenMonitorMapsEqual(
+        IReadOnlyDictionary<string, IntPtr> left,
+        IReadOnlyDictionary<string, IntPtr> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        foreach (var (key, value) in left)
+        {
+            if (!right.TryGetValue(key, out var other) || other != value)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private void RefreshTopmostForForegroundWindow(bool forceGlobalScan = false)
     {
+        if (IsExiting)
+        {
+            return;
+        }
+
+        var latestMonitors = FullscreenForegroundWindowDetector.ScanFullscreenMonitors();
+        var monitorsChanged = !FullscreenMonitorMapsEqual(_fullscreenMonitors, latestMonitors);
+        var newlyEnteredFullscreen = false;
+        if (monitorsChanged)
+        {
+            foreach (var (monKey, hwnd) in latestMonitors)
+            {
+                if (!_fullscreenMonitors.TryGetValue(monKey, out var prevHwnd) || prevHwnd != hwnd)
+                {
+                    newlyEnteredFullscreen = true;
+                    break;
+                }
+            }
+
+            _fullscreenMonitors.Clear();
+            foreach (var (monKey, hwnd) in latestMonitors)
+            {
+                _fullscreenMonitors[monKey] = hwnd;
+            }
+        }
+
         var avoidanceWindow = IntPtr.Zero;
         var avoidanceMonitorDeviceName = "";
         if (ShouldAvoidFullscreenTopmost)
@@ -1573,6 +1974,41 @@ public sealed partial class AppController : IDisposable
                     fullscreenWindow,
                     out avoidanceMonitorDeviceName);
             }
+            else if (latestMonitors.Count > 0)
+            {
+                var first = latestMonitors.First();
+                avoidanceWindow = first.Value;
+                WindowWorkAreaHelper.TryGetMonitorDeviceName(
+                    avoidanceWindow,
+                    out avoidanceMonitorDeviceName);
+            }
+        }
+
+        if (!State.FullscreenTaskbarGuard)
+        {
+            if (_fullscreenTypingWindows.Count > 0 || FullscreenTaskbarGuard.IsActive)
+            {
+                _fullscreenTypingWindows.Clear();
+                FullscreenTaskbarGuard.ReleaseAll();
+            }
+        }
+        else
+        {
+            foreach (var typingWindow in _fullscreenTypingWindows.ToList())
+            {
+                var typingHandle = typingWindow.IsClosed
+                    ? IntPtr.Zero
+                    : new System.Windows.Interop.WindowInteropHelper(typingWindow).Handle;
+                if (typingWindow.IsClosed ||
+                    !typingWindow.IsVisible ||
+                    !IsWindowOnFullscreenMonitor(typingWindow) ||
+                    (typingHandle != IntPtr.Zero && !FullscreenTaskbarGuard.IsSessionActive(typingHandle)))
+                {
+                    ExitFullscreenTypingSession(typingWindow);
+                }
+            }
+
+            FullscreenTaskbarGuard.SyncFullscreenMonitors(_fullscreenMonitors);
         }
 
         var avoidanceWindowChanged = avoidanceWindow != _fullscreenAvoidanceWindow;
@@ -1580,28 +2016,380 @@ public sealed partial class AppController : IDisposable
             avoidanceMonitorDeviceName,
             _fullscreenAvoidanceMonitorDeviceName,
             StringComparison.OrdinalIgnoreCase);
-        if (!avoidanceWindowChanged && !avoidanceMonitorChanged)
-        {
-            if (ShouldAvoidFullscreenTopmost)
-            {
-                WriteFullscreenDebugSnapshot(avoidanceWindow != IntPtr.Zero);
-            }
-
-            return;
-        }
 
         _fullscreenAvoidanceWindow = avoidanceWindow;
         _fullscreenAvoidanceMonitorDeviceName = avoidanceMonitorDeviceName;
-        foreach (var window in _windows.Values)
+
+        var shouldRunConcealment = _fullscreenMonitors.Count > 0 &&
+            IsConcealFullscreenMode &&
+            State.UseCapsuleMode &&
+            State.UseDeepCapsuleMode;
+
+        if (shouldRunConcealment)
         {
-            window.RefreshEffectiveTopmost();
+            if (!_fullscreenProximityTimer.IsEnabled)
+            {
+                _fullscreenProximityTimer.Start();
+            }
+
+            if (monitorsChanged || forceGlobalScan)
+            {
+                if (newlyEnteredFullscreen)
+                {
+                    _pulseFullscreenStripOnNextSync = true;
+                }
+                UpdateFullscreenProximityState(
+                    animate: AnimationHelper.IsEnabled,
+                    pulseStripArrival: newlyEnteredFullscreen,
+                    forceArrange: true);
+            }
         }
-        foreach (var m in _masterCapsules.Values) m.RefreshEffectiveTopmost();
+        else
+        {
+            var hadConcealmentActive = _fullscreenProximityTimer.IsEnabled ||
+                _fullscreenEdgeStrips.Values.Any(s => s.IsVisible) ||
+                _fullscreenProximityAwakeQueues.Count > 0 ||
+                monitorsChanged;
+            _fullscreenProximityTimer.Stop();
+            _fullscreenProximityAwakeQueues.Clear();
+            _fullscreenSeamDwellStartedTicks.Clear();
+            _fullscreenHoldLastInsideTicks.Clear();
+            HideAllFullscreenEdgeStrips();
+            if (hadConcealmentActive && State.UseCapsuleMode && State.UseDeepCapsuleMode)
+            {
+                ArrangeDeepCapsules(animate: AnimationHelper.IsEnabled);
+            }
+        }
+
+        if (monitorsChanged || avoidanceWindowChanged || avoidanceMonitorChanged || forceGlobalScan)
+        {
+            foreach (var window in _windows.Values)
+            {
+                window.SyncFullscreenActivationPolicy();
+                window.RefreshEffectiveTopmost();
+                if (newlyEnteredFullscreen &&
+                    !ShouldAvoidFullscreenTopmost &&
+                    window.IsVisible &&
+                    IsWindowOnFullscreenMonitor(window))
+                {
+                    WindowNative.BringToFrontNoActivate(window);
+                }
+            }
+
+            foreach (var m in _masterCapsules.Values)
+            {
+                m.RefreshEffectiveTopmost();
+            }
+
+            foreach (var strip in _fullscreenEdgeStrips.Values)
+            {
+                if (strip.IsVisible)
+                {
+                    WindowNative.BringToFrontNoActivate(strip);
+                }
+            }
+        }
 
         if (ShouldAvoidFullscreenTopmost)
         {
             WriteFullscreenDebugSnapshot(avoidanceWindow != IntPtr.Zero);
         }
+    }
+
+    internal void RefreshFullscreenRuntimeFromSettings()
+    {
+        if (!State.FullscreenTaskbarGuard && (_fullscreenTypingWindows.Count > 0 || FullscreenTaskbarGuard.IsActive))
+        {
+            _fullscreenTypingWindows.Clear();
+            FullscreenTaskbarGuard.ReleaseAll();
+        }
+
+        foreach (var window in _windows.Values)
+        {
+            window.SyncFullscreenActivationPolicy();
+        }
+
+        _pulseFullscreenStripOnNextSync = true;
+        RefreshFullscreenAvoidanceRuntime();
+        if (State.UseCapsuleMode && State.UseDeepCapsuleMode)
+        {
+            ArrangeDeepCapsules(animate: AnimationHelper.IsEnabled);
+        }
+    }
+
+    internal void RefreshFullscreenEdgeStripsTheme()
+    {
+        foreach (var strip in _fullscreenEdgeStrips.Values)
+        {
+            strip.ApplyTheme();
+        }
+    }
+
+    private bool IsQueueConcealedByFullscreen(string queueKey)
+    {
+        if (!IsConcealFullscreenMode || _fullscreenMonitors.Count == 0)
+        {
+            return false;
+        }
+
+        if (HasDeepCapsuleReorderDragInProgress() || _deepCapsuleContextMenuOwners.Count > 0)
+        {
+            return false;
+        }
+
+        var sep = queueKey.LastIndexOf('|');
+        var monitorPart = sep >= 0 ? queueKey[..sep] : "";
+        if (!_fullscreenMonitors.ContainsKey(monitorPart))
+        {
+            return false;
+        }
+
+        return !_fullscreenProximityAwakeQueues.Contains(queueKey);
+    }
+
+    private void UpdateFullscreenProximityState(
+        bool animate,
+        bool pulseStripArrival,
+        bool forceArrange = false)
+    {
+        if (!State.UseCapsuleMode || !State.UseDeepCapsuleMode || !IsConcealFullscreenMode || _fullscreenMonitors.Count == 0)
+        {
+            return;
+        }
+
+        if (HasDeepCapsuleReorderDragInProgress() || _deepCapsuleContextMenuOwners.Count > 0)
+        {
+            return;
+        }
+
+        var hasCursor = WindowNative.TryGetCursorScreenPosition(out var cursorPx);
+        var nowTick = Environment.TickCount64;
+        var changed = false;
+
+        var capsulePapers = DeepCapsulePapersInOrder();
+        var grouped = capsulePapers.GroupBy(QueueKey).ToList();
+        var liveKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var group in grouped)
+        {
+            var key = group.Key;
+            liveKeys.Add(key);
+            var sep = key.LastIndexOf('|');
+            var monitorKey = sep >= 0 ? key[..sep] : "";
+            if (!_fullscreenMonitors.ContainsKey(monitorKey))
+            {
+                if (_fullscreenProximityAwakeQueues.Remove(key))
+                {
+                    changed = true;
+                }
+                _fullscreenSeamDwellStartedTicks.Remove(key);
+                _fullscreenHoldLastInsideTicks.Remove(key);
+                continue;
+            }
+
+            var sample = group.First();
+            var edge = sample.CapsuleSide == DeepCapsuleSides.Left ? EdgeCapsuleEdge.Left : EdgeCapsuleEdge.Right;
+            if (!WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(monitorKey, out var monitorGeometry) ||
+                monitorGeometry.WorkArea.IsEmpty)
+            {
+                continue;
+            }
+
+            var isCurrentlyAwake = _fullscreenProximityAwakeQueues.Contains(key);
+            if (!hasCursor)
+            {
+                continue;
+            }
+
+            var scaleX = Math.Max(1.0, monitorGeometry.DpiScaleX);
+            var scaleY = Math.Max(1.0, monitorGeometry.DpiScaleY);
+            var localX = (cursorPx.X - monitorGeometry.WorkArea.Left) / scaleX;
+            var localY = (cursorPx.Y - monitorGeometry.WorkArea.Top) / scaleY;
+            var widthDip = monitorGeometry.LocalWorkAreaDip.Width;
+            var heightDip = monitorGeometry.LocalWorkAreaDip.Height;
+
+            var cursorOnMonitorX = edge == EdgeCapsuleEdge.Left
+                ? (localX >= -4.0 && localX <= widthDip)
+                : (localX >= 0.0 && localX <= widthDip + 4.0);
+            var cursorOnMonitorY = localY >= -4.0 && localY <= heightDip + 4.0;
+            var distFromWallDip = edge == EdgeCapsuleEdge.Left
+                ? Math.Max(0.0, localX)
+                : Math.Max(0.0, widthDip - localX);
+
+            if (!isCurrentlyAwake)
+            {
+                const double triggerBandDip = 12.0;
+                const double cornerExclusionDip = 44.0;
+                var inTriggerBand = cursorOnMonitorX &&
+                    distFromWallDip <= triggerBandDip &&
+                    localY >= cornerExclusionDip &&
+                    localY <= Math.Max(cornerExclusionDip, heightDip - cornerExclusionDip);
+
+                if (inTriggerBand)
+                {
+                    var isSharedSeam = WindowWorkAreaHelper.HasAdjacentMonitorOnEdge(monitorGeometry, edge);
+                    if (!isSharedSeam)
+                    {
+                        _fullscreenProximityAwakeQueues.Add(key);
+                        _fullscreenHoldLastInsideTicks[key] = nowTick;
+                        _fullscreenSeamDwellStartedTicks.Remove(key);
+                        changed = true;
+                    }
+                    else
+                    {
+                        if (!_fullscreenSeamDwellStartedTicks.TryGetValue(key, out var dwellStart))
+                        {
+                            _fullscreenSeamDwellStartedTicks[key] = nowTick;
+                        }
+                        else if (nowTick - dwellStart >= 140)
+                        {
+                            _fullscreenProximityAwakeQueues.Add(key);
+                            _fullscreenHoldLastInsideTicks[key] = nowTick;
+                            _fullscreenSeamDwellStartedTicks.Remove(key);
+                            changed = true;
+                        }
+                    }
+                }
+                else
+                {
+                    _fullscreenSeamDwellStartedTicks.Remove(key);
+                }
+            }
+            else
+            {
+                var count = group.Count();
+                var visualOffset = State.UseCapsuleCollapseAll && count > 0 ? 1 : 0;
+                var slotCount = count + visualOffset;
+                var startMargin = DeepCapsuleStartTopMarginForQueue(monitorKey, edge);
+                var queueTopDip = EdgeCapsuleLayout.TopForIndex(0, startMargin, monitorGeometry.LocalWorkAreaDip, slotCount);
+                var visibleSpanDip = Math.Min(
+                    monitorGeometry.LocalWorkAreaDip.Height,
+                    PaperLayoutDefaults.CapsuleHeight + Math.Max(0, slotCount - 1) * EdgeCapsuleLayout.SlotHeight);
+                var queueBottomDip = Math.Min(monitorGeometry.LocalWorkAreaDip.Height, queueTopDip + visibleSpanDip);
+                var holdWidthDip = Math.Max(140.0, VisibleDeepCapsuleRestingWidthForQueue(sample) + 48.0);
+
+                var insideHoldZone = cursorOnMonitorX &&
+                    cursorOnMonitorY &&
+                    distFromWallDip <= holdWidthDip &&
+                    localY >= queueTopDip - 32.0 &&
+                    localY <= queueBottomDip + 32.0;
+
+                if (insideHoldZone || Mouse.LeftButton == MouseButtonState.Pressed)
+                {
+                    _fullscreenHoldLastInsideTicks[key] = nowTick;
+                }
+                else
+                {
+                    if (!_fullscreenHoldLastInsideTicks.TryGetValue(key, out var lastInside))
+                    {
+                        _fullscreenHoldLastInsideTicks[key] = nowTick;
+                    }
+                    else if (nowTick - lastInside >= 280)
+                    {
+                        _fullscreenProximityAwakeQueues.Remove(key);
+                        _fullscreenHoldLastInsideTicks.Remove(key);
+                        _fullscreenSeamDwellStartedTicks.Remove(key);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        foreach (var stale in _fullscreenProximityAwakeQueues.Where(k => !liveKeys.Contains(k)).ToList())
+        {
+            _fullscreenProximityAwakeQueues.Remove(stale);
+            changed = true;
+        }
+
+        if (changed || forceArrange)
+        {
+            if (pulseStripArrival)
+            {
+                _pulseFullscreenStripOnNextSync = true;
+            }
+            ArrangeDeepCapsules(animate: animate);
+        }
+    }
+
+    private void SyncFullscreenEdgeStrips(EdgeCapsuleQueuePlan plan, bool pulseArrival)
+    {
+        if (!State.UseCapsuleMode || !State.UseDeepCapsuleMode || !IsConcealFullscreenMode || _fullscreenMonitors.Count == 0)
+        {
+            HideAllFullscreenEdgeStrips();
+            return;
+        }
+
+        var activeStripKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var queue in plan.Queues)
+        {
+            if (queue.Papers.Count == 0 || !IsQueueConcealedByFullscreen(queue.Key))
+            {
+                continue;
+            }
+
+            var sample = queue.Papers[0];
+            var edge = sample.CapsuleSide == DeepCapsuleSides.Left ? EdgeCapsuleEdge.Left : EdgeCapsuleEdge.Right;
+            var sep = queue.Key.LastIndexOf('|');
+            var monitorKey = sep >= 0 ? queue.Key[..sep] : "";
+            if (!WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(monitorKey, out var monitorGeometry) ||
+                monitorGeometry.WorkArea.IsEmpty)
+            {
+                continue;
+            }
+
+            activeStripKeys.Add(queue.Key);
+            if (!_fullscreenEdgeStrips.TryGetValue(queue.Key, out var strip))
+            {
+                strip = new FullscreenEdgeStripWindow();
+                _fullscreenEdgeStrips[queue.Key] = strip;
+            }
+
+            var visualOffset = queue.HasMaster ? 1 : 0;
+            var slotCount = queue.Papers.Count + visualOffset;
+            var startMargin = DeepCapsuleStartTopMarginForQueue(monitorKey, edge);
+            var anchorTopDip = EdgeCapsuleLayout.TopForIndex(0, startMargin, monitorGeometry.LocalWorkAreaDip, slotCount);
+            var queueSpanDip = Math.Min(
+                monitorGeometry.LocalWorkAreaDip.Height - anchorTopDip,
+                PaperLayoutDefaults.CapsuleHeight + Math.Max(0, slotCount - 1) * EdgeCapsuleLayout.SlotHeight);
+
+            strip.Present(
+                monitorGeometry,
+                edge,
+                anchorTopDip,
+                queueSpanDip,
+                State.FullscreenStripIdleOpacity,
+                pulseArrival);
+        }
+
+        foreach (var (key, strip) in _fullscreenEdgeStrips)
+        {
+            if (!activeStripKeys.Contains(key))
+            {
+                strip.HideStrip();
+            }
+        }
+    }
+
+    private void HideAllFullscreenEdgeStrips()
+    {
+        foreach (var strip in _fullscreenEdgeStrips.Values)
+        {
+            strip.HideStrip();
+        }
+    }
+
+    private void DestroyAllFullscreenEdgeStrips()
+    {
+        foreach (var strip in _fullscreenEdgeStrips.Values.ToList())
+        {
+            TryExitCleanup(() =>
+            {
+                strip.HideStrip();
+                strip.Close();
+            });
+        }
+
+        _fullscreenEdgeStrips.Clear();
     }
 
     private void RefreshTopmostAfterSystemResume()
@@ -1850,6 +2638,10 @@ public sealed partial class AppController : IDisposable
     public void HidePaper(PaperData paper)
     {
         _windows.TryGetValue(paper.Id, out var window);
+        var hadVisibleMainWindow = window != null &&
+            window.IsVisible &&
+            window.Opacity > 0.01 &&
+            (!paper.IsCollapsed || !State.UseDeepCapsuleMode || !CanPaperDisplayAsCapsule(paper));
         window?.PrepareForHide();
         paper.IsVisible = false;
         var visibilityVersion = NextVisibilityAnimationVersion(paper.Id);
@@ -1862,10 +2654,11 @@ public sealed partial class AppController : IDisposable
             }
             window.DetachFromDeepCapsuleStack(animate: State.EnableAnimations);
 
-            // 隐藏动画：淡出
-            if (State.EnableAnimations && window.IsVisible)
+            // 隐藏动画：淡出（仅当笔记纸主窗口在隐藏前确实可见时才播放淡出动画，避免对透明或纯深胶囊状态播放幽灵动画）
+            var hideFadeMs = AnimationHelper.ScaleDurationMs(150, 35);
+            if (hideFadeMs > 0 && hadVisibleMainWindow && window.IsVisible)
             {
-                var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(window.Opacity, 0, TimeSpan.FromMilliseconds(150))
+                var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(window.Opacity, 0, TimeSpan.FromMilliseconds(hideFadeMs))
                 {
                     EasingFunction = AnimationHelper.QuickEase
                 };
@@ -1940,7 +2733,7 @@ public sealed partial class AppController : IDisposable
         }
 
         ArrangeDeepCapsules(animate: State.EnableAnimations);
-        ScheduleStartupShellPrewarm(papersToShow);
+        ScheduleSharedNoteRuntimeWarmup(papersToShow);
         RefreshAllTodoRowsForPaperVisibility();
         RefreshTrayMenu();
         MarkDirty();
@@ -2027,6 +2820,7 @@ public sealed partial class AppController : IDisposable
 
         ArrangeDeepCapsules();
         RefreshTrayMenu();
+        NotifyCrossSyncPaperDeleted(paper);
         SaveNow();
     }
 
@@ -2407,6 +3201,87 @@ public sealed partial class AppController : IDisposable
         SaveNow();
     }
 
+    internal void MoveCapsuleQueue(
+        string sourceMonitorDeviceName,
+        string sourceSide,
+        string targetMonitorDeviceName,
+        string targetSide,
+        DeviceScreenPoint dropPoint)
+    {
+        if (!State.UseCapsuleMode || !State.UseDeepCapsuleMode)
+        {
+            return;
+        }
+
+        var normalizedSourceSide = DeepCapsuleSides.Normalize(sourceSide);
+        var normalizedSourceMonitor = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(sourceMonitorDeviceName);
+        var normalizedTargetSide = DeepCapsuleSides.Normalize(targetSide);
+        var normalizedTargetMonitor = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(targetMonitorDeviceName);
+        var sourceKey = QueueKey(normalizedSourceMonitor, normalizedSourceSide);
+        var targetKey = QueueKey(normalizedTargetMonitor, normalizedTargetSide);
+        if (string.Equals(sourceKey, targetKey, StringComparison.Ordinal))
+        {
+            ArrangeDeepCapsules(animate: true);
+            return;
+        }
+
+        if (!WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(normalizedTargetMonitor, out var targetGeometry))
+        {
+            return;
+        }
+
+        var sourceMembers = DeepCapsulePapersInOrder().Where(p => QueueKey(p) == sourceKey).ToList();
+        if (sourceMembers.Count == 0)
+        {
+            return;
+        }
+
+        var targetHadMembers = DeepCapsulePapersInOrder().Any(p => QueueKey(p) == targetKey);
+        foreach (var paper in sourceMembers)
+        {
+            paper.CapsuleSide = normalizedTargetSide;
+            paper.CapsuleMonitorDeviceName = normalizedTargetMonitor;
+        }
+
+        if (!targetHadMembers)
+        {
+            if (IsCapsuleCollapseAllActiveForQueue(sourceKey))
+            {
+                State.CapsuleCollapseAllActiveQueues[targetKey] = true;
+            }
+            State.CapsuleCollapseAllActiveQueues.Remove(sourceKey);
+            SyncLegacyCollapseAllActiveSummary();
+
+            var area = targetGeometry.LocalWorkAreaDip;
+            var dropY = targetGeometry.DeviceYToLocalDip(dropPoint.Y);
+            var desiredStartTop = dropY - area.Top - PaperLayoutDefaults.CapsuleHeight / 2.0;
+            var slotCount = sourceMembers.Count + (State.UseCapsuleCollapseAll ? 1 : 0);
+            State.DeepCapsuleQueueStartTopMargins[targetKey] =
+                EdgeCapsuleLayout.NormalizeStartTopMargin(desiredStartTop, area, slotCount);
+            State.DeepCapsuleQueueStartTopMargins.Remove(sourceKey);
+
+            if (_masterCapsules.Remove(sourceKey, out var sourceMaster) &&
+                !_masterCapsules.ContainsKey(targetKey))
+            {
+                var targetEdge = normalizedTargetSide == DeepCapsuleSides.Left
+                    ? EdgeCapsuleEdge.Left
+                    : EdgeCapsuleEdge.Right;
+                sourceMaster.SetQueue(targetEdge, normalizedTargetMonitor);
+                _masterCapsules[targetKey] = sourceMaster;
+            }
+        }
+        else
+        {
+            State.CapsuleCollapseAllActiveQueues.Remove(sourceKey);
+            State.DeepCapsuleQueueStartTopMargins.Remove(sourceKey);
+            SyncLegacyCollapseAllActiveSummary();
+        }
+
+        ArrangeDeepCapsules(animate: true);
+        RefreshTrayMenu();
+        SaveNow();
+    }
+
     public void UpdateGeometry(PaperData paper, Window window)
     {
         if (window is PaperWindow { SuppressGeometrySave: true })
@@ -2424,16 +3299,17 @@ public sealed partial class AppController : IDisposable
             return;
         }
 
-        if (window is PaperWindow paperWindow &&
-            paperWindow.TryGetSnappedPresentationBoundsForGeometrySave(out _))
+        if (State.RememberDeepCapsuleExpandedPosition &&
+            window is PaperWindow { ShouldSaveDeepCapsuleExpandedGeometry: true } &&
+            window.WindowState != WindowState.Maximized)
         {
+            UpdateDeepCapsuleExpandedGeometry(paper, window);
             return;
         }
 
-        if (State.RememberDeepCapsuleExpandedPosition &&
-            window is PaperWindow { ShouldSaveDeepCapsuleExpandedGeometry: true })
+        if (window is PaperWindow paperWindow &&
+            paperWindow.TryGetSnappedPresentationBoundsForGeometrySave(out _))
         {
-            UpdateDeepCapsuleExpandedGeometry(paper, window);
             return;
         }
 
@@ -2550,7 +3426,7 @@ public sealed partial class AppController : IDisposable
         return true;
     }
 
-    private void UpdateDeepCapsuleExpandedGeometry(PaperData paper, Window window)
+    internal void UpdateDeepCapsuleExpandedGeometry(PaperData paper, Window window)
     {
         if (!WindowNative.TryGetWindowDeviceBounds(window, out var bounds) ||
             !WindowWorkAreaHelper.TryGetMonitorGeometryForWindowHandle(
@@ -2688,7 +3564,7 @@ public sealed partial class AppController : IDisposable
         }
 
         animate = _deepCapsuleArrangeGate.Consume(animate);
-        animate = animate && State.EnableAnimations;
+        animate = animate && AnimationHelper.IsEnabled;
         if (!State.UseCapsuleMode || !State.UseDeepCapsuleMode)
         {
             foreach (var window in _windows.Values)
@@ -2696,6 +3572,8 @@ public sealed partial class AppController : IDisposable
                 window.DetachFromDeepCapsuleStack();
             }
             DestroyAllMasterCapsules();
+            HideAllFullscreenEdgeStrips();
+            _queueScrollOffsetsDip.Clear();
             return;
         }
 
@@ -2707,6 +3585,10 @@ public sealed partial class AppController : IDisposable
         var queueKeys = plan.Queues.Select(queue => queue.Key).ToList();
         RemoveStaleCollapseAllActiveQueues(queueKeys);
         MigrateLegacyCollapseAllActiveQueues(queueKeys);
+        NormalizeQueueScrollOffsets(plan);
+
+        var pulseStrip = _pulseFullscreenStripOnNextSync;
+        _pulseFullscreenStripOnNextSync = false;
 
         if (flushInitialPresentations)
         {
@@ -2730,7 +3612,9 @@ public sealed partial class AppController : IDisposable
                     window.DetachFromDeepCapsuleStack();
                     continue;
                 }
-                var retracted = placement.VisualOffset > 0 && IsCapsuleCollapseAllActiveForQueue(key);
+                var concealedByFullscreen = IsQueueConcealedByFullscreen(key);
+                var retracted = concealedByFullscreen ||
+                    (placement.VisualOffset > 0 && IsCapsuleCollapseAllActiveForQueue(key));
                 if (retracted)
                 {
                     window.RetractIntoMaster(placement, animate);
@@ -2777,6 +3661,8 @@ public sealed partial class AppController : IDisposable
         {
             SyncMasterCapsules(plan, animate);
         }
+
+        SyncFullscreenEdgeStrips(plan, pulseStrip);
     }
 
     // Reconcile one master pill per non-empty queue (when collapse-all is on). Creates/updates the
@@ -2805,17 +3691,30 @@ public sealed partial class AppController : IDisposable
             var edge = sample.CapsuleSide == DeepCapsuleSides.Left ? EdgeCapsuleEdge.Left : EdgeCapsuleEdge.Right;
             var monitor = sample.CapsuleMonitorDeviceName;
             var retracted = IsCapsuleCollapseAllActiveForQueue(key);
+            var concealed = IsQueueConcealedByFullscreen(key);
 
             if (!_masterCapsules.TryGetValue(key, out var master))
             {
                 master = new MasterCapsuleWindow(this, edge, monitor);
                 _masterCapsules[key] = master;
-                master.ShowPlaced(papers.Count, retracted, animate);
+                if (concealed)
+                {
+                    master.SetFullscreenConcealed(true, animate: false);
+                    master.UpdateState(papers.Count, retracted, animate: false);
+                }
+                else
+                {
+                    master.ShowPlaced(papers.Count, retracted, animate);
+                }
             }
             else
             {
                 master.SetQueue(edge, monitor);
-                master.UpdateState(papers.Count, retracted, animate);
+                master.SetFullscreenConcealed(concealed, animate);
+                if (!concealed)
+                {
+                    master.UpdateState(papers.Count, retracted, animate);
+                }
             }
         }
 
@@ -2991,6 +3890,7 @@ public sealed partial class AppController : IDisposable
             _forceSaveTimer.Stop();
             _hasPendingDirty = false;
             CommitPendingNoteContentsForSave();
+            NotifyCrossSyncStateSaved();
             var version = Interlocked.Increment(ref _saveVersion);
             attemptedVersion = version;
             var stateRevision = Interlocked.Read(ref _stateRevision);
@@ -3580,6 +4480,125 @@ public sealed partial class AppController : IDisposable
             : State.DeepCapsuleStartTopMargin;
     }
 
+    internal double DeepCapsuleQueueScrollOffsetFor(PaperData paper)
+    {
+        var key = QueueKey(paper);
+        return _queueScrollOffsetsDip.TryGetValue(key, out var offset) ? offset : 0;
+    }
+
+    internal bool IsDeepCapsuleQueueOverflowing(string monitorDeviceName, EdgeCapsuleEdge edge)
+    {
+        if (!State.UseCapsuleMode || !State.UseDeepCapsuleMode)
+        {
+            return false;
+        }
+
+        var side = edge == EdgeCapsuleEdge.Left ? DeepCapsuleSides.Left : DeepCapsuleSides.Right;
+        var key = QueueKey(monitorDeviceName, side);
+        if (IsCapsuleCollapseAllActiveForQueue(key))
+        {
+            return false;
+        }
+
+        var realCount = DeepCapsulePapersInOrder().Count(p => QueueKey(p) == key);
+        if (realCount <= 1)
+        {
+            return false;
+        }
+
+        var visualOffset = State.UseCapsuleCollapseAll ? 1 : 0;
+        var area = EdgeCapsuleLayout.LocalWorkAreaForQueue(monitorDeviceName);
+        var startMargin = DeepCapsuleStartTopMarginForQueue(monitorDeviceName, edge);
+        return EdgeCapsuleLayout.MaxScrollOffsetDip(area, startMargin, realCount + visualOffset, visualOffset) > 0.5;
+    }
+
+    internal void ScrollDeepCapsuleQueue(string monitorDeviceName, EdgeCapsuleEdge edge, int wheelNotches)
+    {
+        if (wheelNotches == 0 || !State.UseCapsuleMode || !State.UseDeepCapsuleMode)
+        {
+            return;
+        }
+
+        var side = edge == EdgeCapsuleEdge.Left ? DeepCapsuleSides.Left : DeepCapsuleSides.Right;
+        var key = QueueKey(monitorDeviceName, side);
+        if (IsCapsuleCollapseAllActiveForQueue(key) || IsQueueConcealedByFullscreen(key))
+        {
+            return;
+        }
+
+        var realCount = DeepCapsulePapersInOrder().Count(p => QueueKey(p) == key);
+        if (realCount <= 1)
+        {
+            _queueScrollOffsetsDip.Remove(key);
+            return;
+        }
+
+        var visualOffset = State.UseCapsuleCollapseAll ? 1 : 0;
+        var area = EdgeCapsuleLayout.LocalWorkAreaForQueue(monitorDeviceName);
+        var startMargin = DeepCapsuleStartTopMarginForQueue(monitorDeviceName, edge);
+        var maxScroll = EdgeCapsuleLayout.MaxScrollOffsetDip(area, startMargin, realCount + visualOffset, visualOffset);
+        if (maxScroll <= 0.5)
+        {
+            _queueScrollOffsetsDip.Remove(key);
+            return;
+        }
+
+        _queueScrollOffsetsDip.TryGetValue(key, out var current);
+        var target = Math.Clamp(current + wheelNotches * EdgeCapsuleLayout.SlotHeight, 0, maxScroll);
+        if (Math.Abs(target - current) < 0.5)
+        {
+            return;
+        }
+
+        _queueScrollOffsetsDip[key] = target;
+        ArrangeDeepCapsules(animate: AnimationHelper.IsEnabled);
+    }
+
+    private void NormalizeQueueScrollOffsets(EdgeCapsuleQueuePlan plan)
+    {
+        if (_queueScrollOffsetsDip.Count == 0)
+        {
+            return;
+        }
+
+        var liveKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var queue in plan.Queues)
+        {
+            if (queue.Papers.Count == 0)
+            {
+                continue;
+            }
+
+            liveKeys.Add(queue.Key);
+            if (!_queueScrollOffsetsDip.TryGetValue(queue.Key, out var current))
+            {
+                continue;
+            }
+
+            var sample = queue.Papers[0];
+            var edge = sample.CapsuleSide == DeepCapsuleSides.Left ? EdgeCapsuleEdge.Left : EdgeCapsuleEdge.Right;
+            var sep = queue.Key.LastIndexOf('|');
+            var monitorKey = sep >= 0 ? queue.Key[..sep] : "";
+            var area = EdgeCapsuleLayout.LocalWorkAreaForQueue(monitorKey);
+            var startMargin = DeepCapsuleStartTopMarginForQueue(monitorKey, edge);
+            var visualOffset = queue.HasMaster ? 1 : 0;
+            var maxScroll = EdgeCapsuleLayout.MaxScrollOffsetDip(area, startMargin, queue.Papers.Count + visualOffset, visualOffset);
+            if (maxScroll <= 0.5)
+            {
+                _queueScrollOffsetsDip.Remove(queue.Key);
+            }
+            else
+            {
+                _queueScrollOffsetsDip[queue.Key] = Math.Clamp(current, 0, maxScroll);
+            }
+        }
+
+        foreach (var stale in _queueScrollOffsetsDip.Keys.Where(k => !liveKeys.Contains(k)).ToList())
+        {
+            _queueScrollOffsetsDip.Remove(stale);
+        }
+    }
+
     // Only explicit restore-defaults clears both legacy and per-queue heights. Disabling
     // capsule presentation clears transient slots/retraction, not this persistent preference.
     private void ResetDeepCapsuleStartTopMargins()
@@ -3656,8 +4675,9 @@ public sealed partial class AppController : IDisposable
 
         DisposeRuntimeResources();
         _lifecycleState = AppLifecycleState.Disposed;
-        // The owning Dispatcher must finish WPF shutdown and App.OnExit, which releases the
-        // single-instance listener/mutex. Owned scripts have already stopped before this point.
+        // Release the single-instance lock and arm a bounded shutdown watchdog before handing off
+        // to WPF teardown, preventing third-party window hooks from wedging Application.Shutdown().
+        (Application.Current as App)?.PrepareForTerminalShutdown();
         Application.Current.Shutdown();
     }
 
@@ -3735,6 +4755,7 @@ public sealed partial class AppController : IDisposable
         _startupShellPrewarmGeneration++;
         _isPreparingStartupEdgeCapsules = false;
         StopStateBackupPolicy();
+        StopCrossSync();
         _saveTimer.Stop();
         _forceSaveTimer.Stop();
         StopFullscreenAvoidanceRuntime(restoreTopmost: false);
@@ -3777,6 +4798,9 @@ public sealed partial class AppController : IDisposable
             TryExitCleanup(m.CloseForReal);
         }
         _masterCapsules.Clear();
+        DestroyAllFullscreenEdgeStrips();
+        _fullscreenTypingWindows.Clear();
+        TryExitCleanup(() => FullscreenTaskbarGuard.ReleaseAll());
         TryExitCleanup(_imageStore.Dispose);
         TryExitCleanup(() => scriptShutdown.GetAwaiter().GetResult());
     }

@@ -19,6 +19,7 @@ public sealed partial class PaperWindow
         var bodyWidth = Math.Ceiling(
             CapsuleLeftPadding +
             MeasureCapsuleIconWidth(pixelsPerDip) +
+            MeasureCapsuleTagWidth(pixelsPerDip) +
             CapsuleIconGap +
             MeasureCapsuleTitleWidth(
                 limitForDeepCapsule: true,
@@ -199,7 +200,7 @@ public sealed partial class PaperWindow
 
     private void HideExpandedDeepCapsuleSlotHost(bool animate)
     {
-        animate = animate && _controller.State.EnableAnimations;
+        animate = animate && AnimationHelper.IsEnabled;
         if (animate &&
             _edgeCapsuleHost?.IsVisible == true &&
             HasDeepCapsuleSlotPlacement &&
@@ -224,7 +225,7 @@ public sealed partial class PaperWindow
     public void ClearDeepCapsulePlacement(bool animate = false)
     {
         CancelDeepCapsuleReorderDrag();
-        animate = animate && _controller.State.EnableAnimations;
+        animate = animate && AnimationHelper.IsEnabled;
 
         var shouldRetractBeforeHide = animate &&
             _edgeCapsuleHost?.IsVisible == true &&

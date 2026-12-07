@@ -52,7 +52,9 @@ public sealed class StateStore
 
         if (!mainExists && !backupExists)
         {
-            return new AppState();
+            var freshState = new AppState();
+            NormalizeAfterLoad(freshState);
+            return freshState;
         }
 
         Exception? mainEx = null;
@@ -417,6 +419,8 @@ public sealed class StateStore
         state.GlobalHotkeys ??= new Dictionary<string, string>();
         state.GlobalHotkeyEnabled ??= new Dictionary<string, bool>();
         state.DeepCapsuleQueueStartTopMargins ??= new Dictionary<string, double>();
+        state.SavedPaperTags ??= new List<string>();
+        RemoveNullEntriesInPlace(state.SavedPaperTags);
         RemoveNonFiniteValues(state.DeepCapsuleQueueStartTopMargins);
 
         if (!IsFinite(state.Zoom))
@@ -428,11 +432,17 @@ public sealed class StateStore
             state.DeepCapsuleStartTopMargin = EdgeCapsuleLayout.StartTopMargin;
         }
 
+        state.FullscreenStripIdleOpacity = FullscreenStripOpacities.Normalize(state.FullscreenStripIdleOpacity);
+        var normalizedMotion = MotionLevels.Normalize(state.MotionLevel, state.EnableAnimations);
+        state.MotionLevel = normalizedMotion;
+        state.EnableAnimations = normalizedMotion != MotionLevels.Off;
+
         foreach (var paper in state.Papers)
         {
             paper.Items ??= new List<PaperItem>();
             RemoveNullEntriesInPlace(paper.Items);
 
+            paper.Tag ??= "";
             paper.Content ??= "";
             paper.X = NormalizeCoordinate(paper.X, 120);
             paper.Y = NormalizeCoordinate(paper.Y, 120);
@@ -508,8 +518,9 @@ public sealed class StateStore
 
         RemoveNullEntriesInPlace(state.Papers);
 
+        var migrateLegacyTitleTags = !state.SavedPaperTagsInitialized;
         NormalizeGlobalState(state);
-        NormalizePapers(state);
+        NormalizePapers(state, migrateLegacyTitleTags);
         NormalizeLinks(state);
     }
 
@@ -529,10 +540,23 @@ public sealed class StateStore
         }
 
         state.ExternalMarkdownExtension = ExternalMarkdownFileExtensions.Normalize(state.ExternalMarkdownExtension);
+        if (!state.FullscreenConcealMigratedV1)
+        {
+            if (string.IsNullOrWhiteSpace(state.FullscreenTopmostMode) ||
+                string.Equals(state.FullscreenTopmostMode, FullscreenTopmostModes.Avoid, StringComparison.Ordinal))
+            {
+                state.FullscreenTopmostMode = FullscreenTopmostModes.Conceal;
+            }
+            state.FullscreenConcealMigratedV1 = true;
+        }
         state.FullscreenTopmostMode = FullscreenTopmostModes.Normalize(state.FullscreenTopmostMode);
+        state.FullscreenStripIdleOpacity = FullscreenStripOpacities.Normalize(state.FullscreenStripIdleOpacity);
+        state.MotionLevel = MotionLevels.Normalize(state.MotionLevel, state.EnableAnimations);
+        state.EnableAnimations = state.MotionLevel != MotionLevels.Off;
         state.ResizeGripMode = ResizeGripModes.Normalize(state.ResizeGripMode);
         state.DeepCapsuleSide = DeepCapsuleSides.Normalize(state.DeepCapsuleSide);
         state.DeepCapsuleGapSize = DeepCapsuleGapSizes.Normalize(state.DeepCapsuleGapSize);
+        state.EmptyCapsuleVisualMode = EmptyCapsuleVisualModes.Normalize(state.EmptyCapsuleVisualMode);
         state.DeepCapsuleMonitorDeviceName = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(state.DeepCapsuleMonitorDeviceName);
         state.TodoVisualSize = TodoVisualSizes.Normalize(state.TodoVisualSize);
         state.NoteTextSize = VisualTextSizes.Normalize(state.NoteTextSize);
@@ -559,6 +583,8 @@ public sealed class StateStore
 
         state.MaxTitleLength = PaperTitles.NormalizeMaxTitleLength(state.MaxTitleLength);
         state.DeepCapsuleTitleMeasureCharacterLimit = Math.Clamp(state.DeepCapsuleTitleMeasureCharacterLimit, 0, PaperTitles.MaxConfigurableTitleLength);
+        state.SavedPaperTags = NormalizeSavedPaperTags(state.SavedPaperTags, state.SavedPaperTagsInitialized);
+        state.SavedPaperTagsInitialized = true;
         state.GlobalHotkeys = GlobalShortcutCatalog.NormalizeBindings(state.GlobalHotkeys);
         state.GlobalHotkeyEnabled = GlobalShortcutCatalog.NormalizeEnabled(state.GlobalHotkeyEnabled);
 
@@ -600,7 +626,7 @@ public sealed class StateStore
         RemoveNonFiniteValues(state.DeepCapsuleQueueStartTopMargins);
     }
 
-    private static void NormalizePapers(AppState state)
+    private static void NormalizePapers(AppState state, bool migrateLegacyTitleTags = false)
     {
         var usedPaperIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var paper in state.Papers)
@@ -627,7 +653,31 @@ public sealed class StateStore
             paper.CapsuleMonitorDeviceName = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(capsuleMonitorDeviceName);
             NormalizeDeepCapsuleExpandedGeometry(paper);
 
+            if (migrateLegacyTitleTags && string.IsNullOrWhiteSpace(paper.Tag) && !string.IsNullOrWhiteSpace(paper.Title))
+            {
+                var trimmedTitle = paper.Title.Trim();
+                foreach (var legacyPrefix in new[] { "（待发）", "(待发)" })
+                {
+                    if (trimmedTitle.StartsWith(legacyPrefix, StringComparison.Ordinal))
+                    {
+                        var remainder = trimmedTitle[legacyPrefix.Length..].Trim();
+                        if (!string.IsNullOrEmpty(remainder))
+                        {
+                            paper.Title = remainder;
+                            paper.Tag = PaperTitles.DefaultPendingSendTag;
+                        }
+                        break;
+                    }
+                }
+            }
+
             paper.Title = PaperTitles.CleanCustomTitle(paper.Title, state.MaxTitleLength);
+            paper.Tag = PaperTitles.CleanTag(paper.Tag);
+            if (!string.IsNullOrEmpty(paper.Tag) &&
+                !state.SavedPaperTags.Contains(paper.Tag, StringComparer.Ordinal))
+            {
+                state.SavedPaperTags.Add(paper.Tag);
+            }
             paper.X = NormalizeCoordinate(paper.X, 120);
             paper.Y = NormalizeCoordinate(paper.Y, 120);
             if (double.IsNaN(paper.TextZoom) || double.IsInfinity(paper.TextZoom) || paper.TextZoom <= 0)
@@ -798,11 +848,12 @@ public sealed class StateStore
             paper.DeepCapsuleExpandedHeight.Value,
             fallbackHeight,
             PaperLayoutDefaults.MinHeight);
-        paper.DeepCapsuleExpandedSide = string.IsNullOrWhiteSpace(paper.DeepCapsuleExpandedSide)
+        var hadExpandedSide = !string.IsNullOrWhiteSpace(paper.DeepCapsuleExpandedSide);
+        paper.DeepCapsuleExpandedSide = !hadExpandedSide
             ? paper.CapsuleSide
             : DeepCapsuleSides.Normalize(paper.DeepCapsuleExpandedSide);
         var monitor = string.IsNullOrWhiteSpace(paper.DeepCapsuleExpandedMonitorDeviceName)
-            ? paper.CapsuleMonitorDeviceName
+            ? (hadExpandedSide ? "" : paper.CapsuleMonitorDeviceName)
             : paper.DeepCapsuleExpandedMonitorDeviceName.Trim();
         paper.DeepCapsuleExpandedMonitorDeviceName = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(monitor);
     }
@@ -872,5 +923,29 @@ public sealed class StateStore
     {
         var area = EdgeCapsuleLayout.LocalWorkAreaForQueue(monitorDeviceName);
         return EdgeCapsuleLayout.NormalizeStartTopMargin(value, area, 1);
+    }
+
+    private static List<string> NormalizeSavedPaperTags(List<string>? source, bool initialized)
+    {
+        var normalized = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (source != null)
+        {
+            foreach (var raw in source)
+            {
+                var cleaned = PaperTitles.CleanTag(raw);
+                if (!string.IsNullOrEmpty(cleaned) && seen.Add(cleaned))
+                {
+                    normalized.Add(cleaned);
+                }
+            }
+        }
+
+        if (!initialized && normalized.Count == 0)
+        {
+            normalized.Add(PaperTitles.DefaultPendingSendTag);
+        }
+
+        return normalized;
     }
 }

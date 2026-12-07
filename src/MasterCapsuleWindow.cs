@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -26,12 +27,33 @@ public sealed class MasterCapsuleWindow : Window
     {
         Idle,
         Pending,
-        Dragging
+        Dragging,
+        FloatingDragging,
+        DockingFlight
     }
 
-    private sealed record MasterDragSession(
-        DeviceScreenPoint StartScreenPosition,
-        double StartTopMargin);
+    private sealed class MasterDragSession
+    {
+        public MasterDragSession(
+            DeviceScreenPoint startScreenPosition,
+            double startTopMargin,
+            string startMonitorDeviceName)
+        {
+            StartScreenPosition = startScreenPosition;
+            LastScreenPosition = startScreenPosition;
+            StartTopMargin = startTopMargin;
+            StartMonitorDeviceName = startMonitorDeviceName;
+        }
+
+        public DeviceScreenPoint StartScreenPosition { get; }
+        public DeviceScreenPoint LastScreenPosition { get; set; }
+        public double StartTopMargin { get; }
+        public string StartMonitorDeviceName { get; }
+    }
+
+    private const double FloatingDragOpacity = 0.72;
+    private const int DockingFlightDurationMilliseconds = 165;
+    private const double CrossQueueDragUnlockDistance = 56;
 
     private const int WmSettingChange = 0x001A;
     private const int WmDisplayChange = 0x007E;
@@ -61,11 +83,16 @@ public sealed class MasterCapsuleWindow : Window
 
     private Border _pill = null!;
     private Border _hoverOverlay = null!;
-    private TextBlock _glyph = null!;
+    private Border _topRim = null!;
+    private Border _spineCrease = null!;
+    private Viewbox _glyph = null!;
+    private readonly RotateTransform _glyphRotation = new(0);
+    private readonly TranslateTransform _hoverNudge = new(0, 0);
     private TextBlock _label = null!;
     private StackPanel _contentStack = null!;
 
     private bool _isHovering;
+    private bool _isFullscreenConcealed;
     private int _count;
     private bool _active;
     private MasterGestureState _gestureState;
@@ -78,6 +105,10 @@ public sealed class MasterCapsuleWindow : Window
     // shared start-top margin. It never detaches or changes edge/monitor — that is done by
     // dragging an individual side capsule to another edge / screen.
     private MasterDragSession? _dragSession;
+    private Stopwatch? _dockingFlightClock;
+    private DeviceScreenRect _dockingFlightFromBounds;
+    private DeviceScreenRect _dockingFlightToBounds;
+    private bool _isRenderingHookAttached;
 
     private static readonly DependencyProperty AnimatedTopProperty =
         DependencyProperty.Register(
@@ -192,25 +223,43 @@ public sealed class MasterCapsuleWindow : Window
         };
         content.Children.Add(_hoverOverlay);
 
+        _topRim = new Border
+        {
+            Height = 1,
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(5, 0, 2, 0),
+            Background = Theme.PaperRimBrush,
+            IsHitTestVisible = false
+        };
+        content.Children.Add(_topRim);
+
+        _spineCrease = new Border
+        {
+            Width = 1.5,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Background = Theme.CapsuleSpineBrush,
+            Opacity = 0.65,
+            IsHitTestVisible = false
+        };
+        content.Children.Add(_spineCrease);
+
         var stack = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
             // Hug the left edge; the master pill is never truncated, so content sits flush left.
             HorizontalAlignment = HorizontalAlignment.Left,
-            Margin = new Thickness(MasterLeftPadding, 0, MasterRightPadding, 0)
+            Margin = new Thickness(MasterLeftPadding, 0, MasterRightPadding, 0),
+            RenderTransform = _hoverNudge
         };
         _contentStack = stack;
 
-        _glyph = new TextBlock
-        {
-            Text = "▾",
-            Foreground = Theme.TextBrush,
-            FontFamily = AppTypography.SymbolFontFamily,
-            FontSize = MasterGlyphFontSize,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        _glyph = PaperIcons.Create(PaperIconGlyph.ChevronDown, Math.Max(11.5, MasterGlyphFontSize), Theme.TextBrush);
+        _glyph.VerticalAlignment = VerticalAlignment.Center;
+        _glyph.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+        _glyph.RenderTransform = _glyphRotation;
         stack.Children.Add(_glyph);
 
         _label = new TextBlock
@@ -248,11 +297,31 @@ public sealed class MasterCapsuleWindow : Window
             _hoverOverlay.Background = Brushes.Transparent;
             SetHover(false);
         };
+        _pill.PreviewMouseWheel += (_, e) =>
+        {
+            if (e.Delta == 0)
+            {
+                return;
+            }
+
+            var notches = -Math.Sign(e.Delta) * Math.Max(1, Math.Abs(e.Delta) / 120);
+            _controller.ScrollDeepCapsuleQueue(_queueMonitorDeviceName, _queueEdge, notches);
+            e.Handled = true;
+        };
         _pill.PreviewMouseLeftButtonDown += (_, e) =>
         {
+            CancelDockingFlight();
+            var startPos = DeviceScreenPoint.FromPoint(PointToScreen(e.GetPosition(this)));
+            var startMonitor = WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(
+                _queueMonitorDeviceName,
+                this,
+                out var startGeom)
+                    ? startGeom.DeviceName
+                    : _queueMonitorDeviceName;
             _dragSession = new MasterDragSession(
-                DeviceScreenPoint.FromPoint(PointToScreen(e.GetPosition(this))),
-                _controller.DeepCapsuleStartTopMarginForQueue(_queueMonitorDeviceName, _queueEdge));
+                startPos,
+                _controller.DeepCapsuleStartTopMarginForQueue(_queueMonitorDeviceName, _queueEdge),
+                startMonitor);
             _gestureState = MasterGestureState.Pending;
             _pill.CaptureMouse();
             e.Handled = true;
@@ -260,7 +329,7 @@ public sealed class MasterCapsuleWindow : Window
         _pill.PreviewMouseMove += (_, e) =>
         {
             var session = _dragSession;
-            if (_gestureState == MasterGestureState.Idle ||
+            if (_gestureState is MasterGestureState.Idle or MasterGestureState.DockingFlight ||
                 session == null ||
                 _pill.IsMouseCaptured != true)
             {
@@ -274,6 +343,14 @@ public sealed class MasterCapsuleWindow : Window
             }
 
             var currentScreenPos = DeviceScreenPoint.FromPoint(PointToScreen(e.GetPosition(this)));
+            session.LastScreenPosition = currentScreenPos;
+            if (_gestureState == MasterGestureState.FloatingDragging)
+            {
+                MoveFloatingToScreenPoint(currentScreenPos);
+                e.Handled = true;
+                return;
+            }
+
             if (!WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(_queueMonitorDeviceName, this, out var geometry))
             {
                 return;
@@ -288,6 +365,24 @@ public sealed class MasterCapsuleWindow : Window
                 return;
             }
 
+            if (ShouldUnlockCrossQueueDrag(currentScreenPos, session, geometry))
+            {
+                _gestureState = MasterGestureState.FloatingDragging;
+                ++_moveGeneration;
+                _animatedMonitorGeometry = null;
+                BeginAnimation(AnimatedTopProperty, null);
+                _controller.SetDeepCapsuleStartTopMargin(
+                    _queueMonitorDeviceName,
+                    _queueEdge,
+                    session.StartTopMargin);
+                ApplyMasterFloatingLayout();
+                _pill.Opacity = FloatingDragOpacity;
+                Mouse.OverrideCursor = System.Windows.Input.Cursors.SizeAll;
+                MoveFloatingToScreenPoint(currentScreenPos);
+                e.Handled = true;
+                return;
+            }
+
             if (_gestureState == MasterGestureState.Pending)
             {
                 _gestureState = MasterGestureState.Dragging;
@@ -296,9 +391,6 @@ public sealed class MasterCapsuleWindow : Window
                 BeginAnimation(AnimatedTopProperty, null);
             }
 
-            // The master stays pinned to its queue's edge; vertical drag slides that queue's stack
-            // by driving the shared start-top margin. It never detaches or changes edge/monitor —
-            // moving capsules between queues is done by dragging an individual side capsule.
             var targetMargin = session.StartTopMargin + deltaY;
             _controller.SetDeepCapsuleStartTopMargin(_queueMonitorDeviceName, _queueEdge, targetMargin);
 
@@ -327,8 +419,10 @@ public sealed class MasterCapsuleWindow : Window
         // Pill background is always the opaque PaperBrush; the hover tint lives on the overlay.
         _pill.Background = Theme.PaperBrush;
         _pill.BorderBrush = Theme.PaperBorderBrush;
+        _topRim.Background = Theme.PaperRimBrush;
+        _spineCrease.Background = Theme.CapsuleSpineBrush;
         _hoverOverlay.Background = _isHovering ? Theme.HoverBrush : Brushes.Transparent;
-        _glyph.Foreground = Theme.TextBrush;
+        PaperIcons.SetBrush(_glyph, Theme.TextBrush);
         _label.Foreground = Theme.WeakTextBrush;
     }
 
@@ -338,8 +432,9 @@ public sealed class MasterCapsuleWindow : Window
         FontSize = AppTypography.Scale(12);
         Language = AppTypography.Language;
         AppTypography.ApplyTextRendering(this);
-        _glyph.FontFamily = AppTypography.SymbolFontFamily;
-        _glyph.FontSize = MasterGlyphFontSize;
+        var glyphSize = Math.Max(11.5, MasterGlyphFontSize);
+        _glyph.Width = glyphSize;
+        _glyph.Height = glyphSize;
         _label.FontFamily = MasterLabelFontFamily;
         _label.FontSize = MasterLabelFontSize;
         _label.FontWeight = MasterLabelFontWeight;
@@ -370,45 +465,238 @@ public sealed class MasterCapsuleWindow : Window
     {
         _count = count;
         _active = active;
-        ApplyStateVisuals();
+        ApplyStateVisuals(animate);
+        if (_isFullscreenConcealed)
+        {
+            if (IsVisible)
+            {
+                Hide();
+            }
+            return;
+        }
 
         MoveToTarget(animate);
         RefreshEffectiveTopmost();
     }
 
-    private void ApplyStateVisuals()
+    public void SetFullscreenConcealed(bool concealed, bool animate)
     {
-        _glyph.Text = _active ? "▸" : "▾";
+        if (_isClosingForReal || _isFullscreenConcealed == concealed)
+        {
+            return;
+        }
+
+        _isFullscreenConcealed = concealed;
+        if (concealed)
+        {
+            SetHover(false);
+            _hoverOverlay.Background = Brushes.Transparent;
+            var duration = animate ? AnimationHelper.ScaleDurationMs(135, 35) : 0;
+            if (!IsVisible || duration <= 0)
+            {
+                BeginAnimation(OpacityProperty, null);
+                Opacity = 0;
+                if (IsVisible)
+                {
+                    Hide();
+                }
+                return;
+            }
+
+            var fadeOut = new DoubleAnimation
+            {
+                From = Opacity,
+                To = 0,
+                Duration = TimeSpan.FromMilliseconds(duration),
+                EasingFunction = AnimationHelper.SmoothEase
+            };
+            fadeOut.Completed += (_, _) =>
+            {
+                BeginAnimation(OpacityProperty, null);
+                Opacity = 0;
+                if (_isFullscreenConcealed && !_isClosingForReal && IsVisible)
+                {
+                    Hide();
+                }
+            };
+            BeginAnimation(OpacityProperty, fadeOut);
+            return;
+        }
+
+        ShowPlaced(_count, _active, animate);
+    }
+
+    private void ApplyStateVisuals(bool animate = false)
+    {
+        var targetAngle = !_active
+            ? 0.0
+            : (_queueEdge == EdgeCapsuleEdge.Left ? -90.0 : 90.0);
+        var rotateMs = animate ? AnimationHelper.ScaleDurationMs(160, 40) : 0;
+        _glyphRotation.BeginAnimation(RotateTransform.AngleProperty, null);
+        if (rotateMs > 0 && Math.Abs(_glyphRotation.Angle - targetAngle) > 0.5)
+        {
+            var fromAngle = _glyphRotation.Angle;
+            _glyphRotation.Angle = targetAngle;
+            var rotAnim = new DoubleAnimation(fromAngle, targetAngle, TimeSpan.FromMilliseconds(rotateMs))
+            {
+                EasingFunction = AnimationHelper.PrimaryEase,
+                FillBehavior = FillBehavior.Stop
+            };
+            _glyphRotation.BeginAnimation(RotateTransform.AngleProperty, rotAnim);
+        }
+        else
+        {
+            _glyphRotation.Angle = targetAngle;
+        }
+
         _label.Visibility = _controller.State.CompactMasterCapsule ? Visibility.Collapsed : Visibility.Visible;
         _label.Text = _active
             ? string.Format(UiLanguages.EffectiveUiCulture, Strings.Get("CapsuleCollapseAllCountFormat"), _count)
             : Strings.Get("CapsuleCollapseAllLabel");
-        _pill.ToolTip = _active
+        var baseTip = _active
             ? Strings.Get("CapsuleCollapseAllCollapsedTip")
             : Strings.Get("CapsuleCollapseAllExpandedTip");
+        if (!_active && _controller.IsDeepCapsuleQueueOverflowing(_queueMonitorDeviceName, _queueEdge))
+        {
+            baseTip += Strings.Get("CapsuleScrollHintSuffix");
+        }
+        _pill.ToolTip = baseTip;
     }
 
     private void SetHover(bool hovering)
     {
-        // Hover only changes the pill background (handled in the MouseEnter/Leave handlers);
-        // the master pill does not move, so there is nothing to reposition here.
         _isHovering = hovering;
+        var targetX = hovering && AnimationHelper.IsEnabled && !AnimationHelper.IsSubtle
+            ? (_queueEdge == EdgeCapsuleEdge.Left ? 1.5 : -1.5)
+            : 0.0;
+        var nudgeMs = AnimationHelper.ScaleDurationMs(130, 35);
+        _hoverNudge.BeginAnimation(TranslateTransform.XProperty, null);
+        if (nudgeMs > 0 && Math.Abs(_hoverNudge.X - targetX) > 0.05)
+        {
+            var fromX = _hoverNudge.X;
+            _hoverNudge.X = targetX;
+            var anim = new DoubleAnimation(fromX, targetX, TimeSpan.FromMilliseconds(nudgeMs))
+            {
+                EasingFunction = AnimationHelper.SmoothEase,
+                FillBehavior = FillBehavior.Stop
+            };
+            _hoverNudge.BeginAnimation(TranslateTransform.XProperty, anim);
+        }
+        else
+        {
+            _hoverNudge.X = targetX;
+        }
+    }
+
+    private bool ShouldUnlockCrossQueueDrag(
+        DeviceScreenPoint currentScreenPos,
+        MasterDragSession session,
+        MonitorGeometry startGeometry)
+    {
+        if (!_controller.State.AllowDeepCapsuleCrossEdgeDrag)
+        {
+            return false;
+        }
+
+        var horizontalDelta = Math.Abs(currentScreenPos.X - session.StartScreenPosition.X);
+        if (horizontalDelta >= CrossQueueDragUnlockDistance * startGeometry.DpiScaleX)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrEmpty(session.StartMonitorDeviceName))
+        {
+            return false;
+        }
+
+        var currentMonitor = WindowWorkAreaHelper.MonitorAtDeviceScreenPoint(currentScreenPos);
+        return currentMonitor.HasValue &&
+            !string.IsNullOrEmpty(currentMonitor.Value.DeviceName) &&
+            !string.Equals(
+                currentMonitor.Value.DeviceName,
+                session.StartMonitorDeviceName,
+                StringComparison.Ordinal);
     }
 
     private bool FinishMasterGesture(bool commit, bool clearFocus = true)
     {
         var session = _dragSession;
-        var wasDragging = _gestureState == MasterGestureState.Dragging && session != null;
-        _gestureState = MasterGestureState.Idle;
+        var previousState = _gestureState;
+        var wasDragging = previousState is MasterGestureState.Dragging or MasterGestureState.FloatingDragging &&
+            session != null;
         _dragSession = null;
+        Mouse.OverrideCursor = null;
         var hadCapture = _pill.IsMouseCaptured;
         if (_pill.IsMouseCaptured)
         {
             _pill.ReleaseMouseCapture();
         }
 
-        if (wasDragging)
+        if (previousState == MasterGestureState.FloatingDragging && session != null)
         {
+            if (commit)
+            {
+                if (!WindowWorkAreaHelper.TryGetMonitorGeometryAtDeviceScreenPoint(
+                        session.LastScreenPosition,
+                        out var targetGeometry) &&
+                    !WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(
+                        _queueMonitorDeviceName,
+                        this,
+                        out targetGeometry))
+                {
+                    _gestureState = MasterGestureState.Idle;
+                    _pill.Opacity = 1;
+                    MoveToTarget(animate: true);
+                    return wasDragging;
+                }
+                var targetMonitor = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(targetGeometry.DeviceName);
+                var targetSide = session.LastScreenPosition.X <
+                    targetGeometry.WorkArea.Left + targetGeometry.WorkArea.Width / 2.0
+                        ? DeepCapsuleSides.Left
+                        : DeepCapsuleSides.Right;
+                var currentSide = _queueEdge == EdgeCapsuleEdge.Left
+                    ? DeepCapsuleSides.Left
+                    : DeepCapsuleSides.Right;
+                var currentMonitor = WindowWorkAreaHelper.NormalizeQueueMonitorDeviceName(_queueMonitorDeviceName);
+                var queueChanged = targetSide != currentSide ||
+                    !string.Equals(targetMonitor, currentMonitor, StringComparison.Ordinal);
+
+                var hasStartBounds = WindowNative.TryGetWindowDeviceBounds(this, out var startBounds);
+                _gestureState = MasterGestureState.DockingFlight;
+                if (queueChanged)
+                {
+                    _controller.MoveCapsuleQueue(
+                        _queueMonitorDeviceName,
+                        currentSide,
+                        targetMonitor,
+                        targetSide,
+                        session.LastScreenPosition);
+                }
+
+                if (!_isClosingForReal)
+                {
+                    if (hasStartBounds)
+                    {
+                        BeginMasterDockingFlight(startBounds);
+                    }
+                    else
+                    {
+                        _gestureState = MasterGestureState.Idle;
+                        _pill.Opacity = 1;
+                        MoveToTarget(animate: true);
+                    }
+                }
+            }
+            else
+            {
+                _gestureState = MasterGestureState.Idle;
+                _pill.Opacity = 1;
+                MoveToTarget(animate: true);
+            }
+        }
+        else if (previousState == MasterGestureState.Dragging && session != null)
+        {
+            _gestureState = MasterGestureState.Idle;
             // Live movement updates the queue immediately so the stack follows the pointer.
             // Only the explicit MouseUp path persists that value; every other exit restores the
             // session snapshot before the autosave timer can make the preview authoritative.
@@ -417,8 +705,12 @@ public sealed class MasterCapsuleWindow : Window
                 _queueEdge,
                 commit
                     ? _controller.DeepCapsuleStartTopMarginForQueue(_queueMonitorDeviceName, _queueEdge)
-                    : session!.StartTopMargin,
+                    : session.StartTopMargin,
                 commit);
+        }
+        else
+        {
+            _gestureState = MasterGestureState.Idle;
         }
 
         if (hadCapture && clearFocus)
@@ -439,9 +731,7 @@ public sealed class MasterCapsuleWindow : Window
 
     private double MasterDockedWidth(double pixelsPerDip)
     {
-        var glyphWidth = Math.Max(
-            MeasureText("▾", MasterGlyphFontSize, FontWeights.SemiBold, AppTypography.SymbolFontFamily, pixelsPerDip),
-            MeasureText("▸", MasterGlyphFontSize, FontWeights.SemiBold, AppTypography.SymbolFontFamily, pixelsPerDip));
+        var glyphWidth = Math.Ceiling(Math.Max(11.5, MasterGlyphFontSize));
         if (_controller.State.CompactMasterCapsule)
         {
             // Removing the label also removes its gap; keep the existing real HWND geometry
@@ -506,6 +796,9 @@ public sealed class MasterCapsuleWindow : Window
             ? new Thickness(0, MasterInteriorBorderThickness, MasterInteriorBorderThickness, MasterInteriorBorderThickness)
             : new Thickness(MasterInteriorBorderThickness, MasterInteriorBorderThickness, 0, MasterInteriorBorderThickness);
         _hoverOverlay.CornerRadius = edgeCorner;
+        _spineCrease.Visibility = Visibility.Visible;
+        _spineCrease.HorizontalAlignment = leftEdge ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+        _topRim.Margin = leftEdge ? new Thickness(0, 0, 5, 0) : new Thickness(5, 0, 0, 0);
 
         _contentStack.HorizontalAlignment = leftEdge ? HorizontalAlignment.Right : HorizontalAlignment.Left;
         _contentStack.Margin = leftEdge
@@ -571,9 +864,155 @@ public sealed class MasterCapsuleWindow : Window
 
     private int QueueSlotCount => Math.Max(1, _count + 1);
 
-    private void MoveToTarget(bool animate)
+    private void ApplyMasterFloatingLayout()
+    {
+        var radius = new CornerRadius(EdgeCapsuleLayout.CornerRadius);
+        _pill.Margin = new Thickness(WindowChromeMargin);
+        _pill.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _pill.Width = double.NaN;
+        _pill.CornerRadius = radius;
+        _pill.BorderThickness = new Thickness(MasterInteriorBorderThickness);
+        _hoverOverlay.CornerRadius = radius;
+        _spineCrease.Visibility = Visibility.Collapsed;
+        _topRim.Margin = new Thickness(5, 0, 5, 0);
+
+        _contentStack.HorizontalAlignment = HorizontalAlignment.Center;
+        _contentStack.Margin = new Thickness(MasterLeftPadding, 0, MasterRightPadding, 0);
+        _contentStack.Children.Clear();
+        _label.Margin = new Thickness(MasterGlyphGap, 0, 0, 0);
+        _contentStack.Children.Add(_glyph);
+        _contentStack.Children.Add(_label);
+    }
+
+    private void MoveFloatingToScreenPoint(DeviceScreenPoint screenPoint)
     {
         if (_isClosingForReal)
+        {
+            return;
+        }
+
+        if (!WindowWorkAreaHelper.TryGetMonitorGeometryAtDeviceScreenPoint(
+                screenPoint,
+                out var geometry) &&
+            !WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(
+                _queueMonitorDeviceName,
+                this,
+                out geometry))
+        {
+            return;
+        }
+        var widthDip = MasterDockedWidth(geometry.DpiScaleY) + WindowChromeMargin;
+        var heightDip = PaperLayoutDefaults.CapsuleHeight + WindowChromeMargin * 2;
+        var widthPx = Math.Max(1, (int)Math.Round(widthDip * geometry.DpiScaleX));
+        var heightPx = Math.Max(1, (int)Math.Round(heightDip * geometry.DpiScaleY));
+        var leftPx = (int)Math.Round(screenPoint.X - widthPx / 2.0);
+        var topPx = (int)Math.Round(screenPoint.Y - heightPx / 2.0);
+        WindowNative.TrySetWindowDeviceBounds(
+            this,
+            new DeviceScreenRect(leftPx, topPx, widthPx, heightPx));
+    }
+
+    private void BeginMasterDockingFlight(DeviceScreenRect fromBounds)
+    {
+        if (_isClosingForReal ||
+            !WindowWorkAreaHelper.TryGetMonitorGeometryForDevice(
+                _queueMonitorDeviceName,
+                this,
+                out var geometry))
+        {
+            CancelDockingFlight();
+            _pill.Opacity = 1;
+            MoveToTarget(animate: false);
+            return;
+        }
+
+        var requestedWidth = MasterDockedWidth(geometry.DpiScaleY);
+        var targetTop = EdgeCapsuleLayout.TopForIndex(
+            0,
+            QueueStartTopMargin,
+            geometry.LocalWorkAreaDip,
+            QueueSlotCount);
+        var targetLayout = EdgeCapsuleGeometry.Calculate(new EdgeCapsuleGeometryInput(
+            geometry,
+            _queueEdge,
+            targetTop,
+            requestedWidth,
+            0,
+            PaperLayoutDefaults.CapsuleHeight));
+        _dockingFlightFromBounds = fromBounds;
+        _dockingFlightToBounds = targetLayout.Bounds;
+        _dockingFlightClock = Stopwatch.StartNew();
+        AttachDockingFlightRenderingHook();
+    }
+
+    private void AttachDockingFlightRenderingHook()
+    {
+        if (_isRenderingHookAttached)
+        {
+            return;
+        }
+
+        CompositionTarget.Rendering += OnDockingFlightRendering;
+        _isRenderingHookAttached = true;
+    }
+
+    private void DetachDockingFlightRenderingHook()
+    {
+        if (!_isRenderingHookAttached)
+        {
+            return;
+        }
+
+        CompositionTarget.Rendering -= OnDockingFlightRendering;
+        _isRenderingHookAttached = false;
+    }
+
+    private void CancelDockingFlight()
+    {
+        DetachDockingFlightRenderingHook();
+        _dockingFlightClock = null;
+        if (_gestureState == MasterGestureState.DockingFlight)
+        {
+            _gestureState = MasterGestureState.Idle;
+            _pill.Opacity = 1;
+        }
+    }
+
+    private void OnDockingFlightRendering(object? sender, EventArgs e)
+    {
+        if (_isClosingForReal ||
+            _gestureState != MasterGestureState.DockingFlight ||
+            _dockingFlightClock == null)
+        {
+            CancelDockingFlight();
+            return;
+        }
+
+        var progress = Math.Clamp(
+            _dockingFlightClock.Elapsed.TotalMilliseconds / DockingFlightDurationMilliseconds,
+            0.0,
+            1.0);
+        var inverse = 1.0 - progress;
+        var eased = 1.0 - inverse * inverse * inverse;
+        _pill.Opacity = FloatingDragOpacity + (1.0 - FloatingDragOpacity) * eased;
+
+        var left = (int)Math.Round(_dockingFlightFromBounds.Left + (_dockingFlightToBounds.Left - _dockingFlightFromBounds.Left) * eased);
+        var top = (int)Math.Round(_dockingFlightFromBounds.Top + (_dockingFlightToBounds.Top - _dockingFlightFromBounds.Top) * eased);
+        var width = Math.Max(1, (int)Math.Round(_dockingFlightFromBounds.Width + (_dockingFlightToBounds.Width - _dockingFlightFromBounds.Width) * eased));
+        var height = Math.Max(1, (int)Math.Round(_dockingFlightFromBounds.Height + (_dockingFlightToBounds.Height - _dockingFlightFromBounds.Height) * eased));
+        WindowNative.TrySetWindowDeviceBounds(this, new DeviceScreenRect(left, top, width, height));
+
+        if (progress >= 1.0)
+        {
+            CancelDockingFlight();
+            MoveToTarget(animate: false);
+        }
+    }
+
+    private void MoveToTarget(bool animate)
+    {
+        if (_isClosingForReal ||
+            _gestureState is MasterGestureState.FloatingDragging or MasterGestureState.DockingFlight)
         {
             return;
         }
@@ -588,7 +1027,7 @@ public sealed class MasterCapsuleWindow : Window
             return;
         }
 
-        animate = animate && _controller.State.EnableAnimations;
+        animate = animate && AnimationHelper.IsEnabled;
         var localArea = geometry.LocalWorkAreaDip;
         var requestedWidth = MasterDockedWidth(geometry.DpiScaleY);
         var targetTop = EdgeCapsuleLayout.TopForIndex(
@@ -599,7 +1038,8 @@ public sealed class MasterCapsuleWindow : Window
         var currentTop = double.IsNaN(_currentTopDip) ? targetTop : _currentTopDip;
 
         ApplyMasterDeviceBounds(currentTop, requestedWidth, geometry);
-        if (!animate || Math.Abs(currentTop - targetTop) < 0.5)
+        var moveDurationMs = AnimationHelper.ScaleDurationMs(EdgeCapsuleLayout.SlotMoveMilliseconds, 40);
+        if (!animate || moveDurationMs <= 0 || Math.Abs(currentTop - targetTop) < 0.5)
         {
             _animatedMonitorGeometry = null;
             BeginAnimation(AnimatedTopProperty, null);
@@ -616,8 +1056,8 @@ public sealed class MasterCapsuleWindow : Window
         {
             From = currentTop,
             To = targetTop,
-            Duration = TimeSpan.FromMilliseconds(EdgeCapsuleLayout.SlotMoveMilliseconds),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            Duration = TimeSpan.FromMilliseconds(moveDurationMs),
+            EasingFunction = AnimationHelper.PrimaryEase
         };
         topAnim.Completed += (_, _) =>
         {
@@ -737,14 +1177,23 @@ public sealed class MasterCapsuleWindow : Window
     {
         _count = count;
         _active = active;
-        ApplyStateVisuals();
+        ApplyStateVisuals(animate: false);
+        if (_isFullscreenConcealed)
+        {
+            if (IsVisible)
+            {
+                Hide();
+            }
+            return;
+        }
 
         MoveToTarget(animate: false);
         Show();
         MoveToTarget(animate: false);
         RefreshEffectiveTopmost();
 
-        if (!animate)
+        var fadeMs = animate ? AnimationHelper.ScaleDurationMs(160, 35) : 0;
+        if (fadeMs <= 0)
         {
             BeginAnimation(OpacityProperty, null);
             Opacity = 1;
@@ -755,8 +1204,8 @@ public sealed class MasterCapsuleWindow : Window
         {
             From = 0,
             To = 1,
-            Duration = TimeSpan.FromMilliseconds(160),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            Duration = TimeSpan.FromMilliseconds(fadeMs),
+            EasingFunction = AnimationHelper.SmoothEase
         };
         fadeIn.Completed += (_, _) =>
         {
@@ -774,6 +1223,7 @@ public sealed class MasterCapsuleWindow : Window
         }
 
         _isClosingForReal = true;
+        CancelDockingFlight();
         FinishMasterGesture(commit: false, clearFocus: false);
         _contextMenuSession.Dispose();
         ++_moveGeneration;

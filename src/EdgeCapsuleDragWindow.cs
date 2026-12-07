@@ -5,6 +5,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Animation;
+using System.Windows.Shapes;
 
 namespace PaperTodo;
 
@@ -19,6 +20,10 @@ internal sealed record EdgeCapsuleDragWindowOptions
     public required double IconGap { get; init; }
     public required double RightPadding { get; init; }
     public required string Icon { get; init; }
+    public CapsuleIconKind IconKind { get; init; } = CapsuleIconKind.Note;
+    public string EmptyVisualMode { get; init; } = EmptyCapsuleVisualModes.Off;
+    public bool DistinguishEmptyEnabled { get; init; }
+    public string Tag { get; init; } = "";
     public required string Label { get; init; }
     public required double IconFontSize { get; init; }
     public required double LabelFontSize { get; init; }
@@ -29,6 +34,7 @@ internal sealed record EdgeCapsuleDragWindowOptions
     public required Brush PaperBrush { get; init; }
     public required Brush PaperBorderBrush { get; init; }
     public required Brush IconBrush { get; init; }
+    public Brush? TagForegroundBrush { get; init; }
     public required Brush LabelBrush { get; init; }
     public required Brush OutlineBrush { get; init; }
     public required bool Topmost { get; init; }
@@ -66,6 +72,7 @@ internal sealed class EdgeCapsuleDragWindow : Window
         long DurationTimestampTicks,
         Action<bool> Completed);
 
+    private const double FloatingDragOpacity = 0.72;
     private readonly ScaleTransform _entranceScale = new(1, 1);
     private readonly double _widthDip;
     private readonly double _heightDip;
@@ -126,6 +133,8 @@ internal sealed class EdgeCapsuleDragWindow : Window
         WindowNative.CreateSystemAwareTopLevelWindowHandle(this);
         _entranceScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         _entranceScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        _surface.Opacity = FloatingDragOpacity;
+        _outline.Opacity = FloatingDragOpacity;
         if (!animate)
         {
             _entranceScale.ScaleX = 1;
@@ -251,8 +260,7 @@ internal sealed class EdgeCapsuleDragWindow : Window
         _entranceScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
         _entranceScale.ScaleX = 1;
         _entranceScale.ScaleY = 1;
-        _surface.Opacity = 1;
-        _outline.Opacity = 1;
+        var startOpacity = Math.Clamp(_surface.Opacity, FloatingDragOpacity, 1.0);
         if (!WindowNative.TryGetWindowDeviceBounds(this, out var startHostBounds) ||
             startHostBounds.IsEmpty)
         {
@@ -307,7 +315,7 @@ internal sealed class EdgeCapsuleDragWindow : Window
             targetEdge,
             startSurfaceWidthDip,
             targetSurfaceWidthDip,
-            1,
+            startOpacity,
             Stopwatch.GetTimestamp(),
             AnimationDurationTicks(durationMilliseconds),
             completed);
@@ -380,6 +388,12 @@ internal sealed class EdgeCapsuleDragWindow : Window
         var progress = 1.0 - Math.Pow(1.0 - rawProgress, 3.0);
         if (animation.Phase == DockingHandoffAnimationPhase.Flight)
         {
+            var currentOpacity = Math.Clamp(
+                animation.StartOpacity + (1.0 - animation.StartOpacity) * progress,
+                0,
+                1);
+            _surface.Opacity = currentOpacity;
+            _outline.Opacity = currentOpacity;
             var hostPosition = EdgeCapsuleGeometry.InterpolateDevicePosition(
                 animation.Geometry.HostStartBounds,
                 animation.Geometry.HostTargetBounds,
@@ -436,6 +450,8 @@ internal sealed class EdgeCapsuleDragWindow : Window
             return;
         }
 
+        _surface.Opacity = 1;
+        _outline.Opacity = 1;
         if (!ApplyDockingFrame(
                 new DeviceScreenPoint(
                     animation.Geometry.HostTargetBounds.Left,
@@ -613,19 +629,75 @@ internal sealed class EdgeCapsuleDragWindow : Window
         };
         root.Children.Add(surface);
 
+        var isEmptyMist = options.EmptyVisualMode == EmptyCapsuleVisualModes.Mist;
+        var isEmptyDashed = options.EmptyVisualMode == EmptyCapsuleVisualModes.Dashed;
+        var isEmptyVisual = isEmptyMist || isEmptyDashed;
+        var paperFill = isEmptyMist
+            ? Theme.EmptyCapsuleMistPaperBrush
+            : isEmptyDashed
+                ? Theme.EmptyCapsuleDashedPaperBrush
+                : options.PaperBrush;
+        var paperBorder = isEmptyMist
+            ? Theme.EmptyCapsuleMistBorderBrush
+            : isEmptyDashed
+                ? Brushes.Transparent
+                : options.PaperBorderBrush;
+        var iconBrush = isEmptyMist
+            ? Theme.EmptyCapsuleMistIconBrush
+            : isEmptyDashed
+                ? Theme.EmptyCapsuleDashedIconBrush
+                : options.DistinguishEmptyEnabled
+                    ? Theme.CapsuleFilledIconBrush
+                    : options.IconBrush;
+        var labelBrush = isEmptyMist
+            ? Theme.EmptyCapsuleMistTextBrush
+            : isEmptyDashed
+                ? Theme.EmptyCapsuleDashedTextBrush
+                : options.DistinguishEmptyEnabled
+                    ? Theme.CapsuleFilledTextBrush
+                    : options.LabelBrush;
+
+        var chromeDecor = new Grid { IsHitTestVisible = false };
+        chromeDecor.Children.Add(new Border
+        {
+            Height = 1,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(6, 0, 6, 0),
+            Background = Theme.PaperRimBrush,
+            Opacity = isEmptyVisual ? 0.25 : 1.0,
+            IsHitTestVisible = false
+        });
+        if (isEmptyDashed)
+        {
+            var dashedRect = new Rectangle
+            {
+                RadiusX = options.Shape.CornerRadiusDip,
+                RadiusY = options.Shape.CornerRadiusDip,
+                Stroke = Theme.EmptyCapsuleDashedBorderBrush,
+                StrokeThickness = 1.15,
+                StrokeDashArray = new DoubleCollection { 3.4, 2.4 },
+                StrokeDashCap = PenLineCap.Round,
+                SnapsToDevicePixels = true,
+                IsHitTestVisible = false
+            };
+            chromeDecor.Children.Add(dashedRect);
+        }
+
         surface.Children.Add(new Border
         {
             Margin = new Thickness(options.WindowChromeMargin),
-            Background = options.PaperBrush,
-            BorderBrush = options.PaperBorderBrush,
-            BorderThickness = new Thickness(1),
+            Background = paperFill,
+            BorderBrush = paperBorder,
+            BorderThickness = new Thickness(isEmptyDashed ? 0 : 1),
             CornerRadius = new CornerRadius(options.Shape.CornerRadiusDip),
             SnapsToDevicePixels = true,
+            Child = chromeDecor,
             Effect = new DropShadowEffect
             {
-                BlurRadius = 8,
-                ShadowDepth = 1,
-                Opacity = 0.12
+                BlurRadius = isEmptyVisual ? 6 : 10,
+                ShadowDepth = isEmptyVisual ? 0.5 : 1.5,
+                Direction = 270,
+                Opacity = isEmptyVisual ? 0.06 : 0.14
             }
         });
 
@@ -644,24 +716,51 @@ internal sealed class EdgeCapsuleDragWindow : Window
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var icon = new TextBlock
-        {
-            Text = options.Icon,
-            Foreground = options.IconBrush,
-            FontFamily = options.SymbolFontFamily,
-            FontSize = options.IconFontSize,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var icon = PaperIcons.Create(
+            PaperIcons.ForCapsuleKind(options.IconKind, isEmptyVisual),
+            Math.Max(11.5, options.IconFontSize),
+            iconBrush);
+        icon.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(icon, 0);
         content.Children.Add(icon);
+
+        var cleanedTag = PaperTitles.CleanTag(options.Tag);
+        if (!string.IsNullOrEmpty(cleanedTag))
+        {
+            var tagText = new TextBlock
+            {
+                Text = cleanedTag,
+                Foreground = options.TagForegroundBrush ?? Theme.TextBrush,
+                FontFamily = options.UiFontFamily,
+                FontSize = Math.Max(9.5, Math.Round(options.LabelFontSize - 1.5, 1)),
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            AppTypography.ApplyTextRendering(tagText);
+            var tagBadge = new Border
+            {
+                Background = Theme.Tint((byte)(Theme.IsDark ? 52 : 32)),
+                BorderBrush = Theme.Tint((byte)(Theme.IsDark ? 128 : 92)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(4.5, 0.5, 4.5, 0.5),
+                Margin = new Thickness(options.IconGap, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Opacity = isEmptyMist ? 0.68 : isEmptyDashed ? 0.78 : 1.0,
+                SnapsToDevicePixels = true,
+                Child = tagText
+            };
+            Grid.SetColumn(tagBadge, 1);
+            content.Children.Add(tagBadge);
+        }
 
         var label = new TextBlock
         {
             Text = options.Label,
-            Foreground = options.LabelBrush,
+            Foreground = labelBrush,
             FontFamily = options.UiFontFamily,
             FontSize = options.LabelFontSize,
             FontWeight = options.LabelFontWeight,
@@ -671,7 +770,7 @@ internal sealed class EdgeCapsuleDragWindow : Window
             TextTrimming = TextTrimming.CharacterEllipsis
         };
         AppTypography.ApplyTextRendering(label);
-        Grid.SetColumn(label, 1);
+        Grid.SetColumn(label, 2);
         content.Children.Add(label);
 
         var contentArea = new Border

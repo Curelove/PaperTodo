@@ -117,6 +117,14 @@ public sealed partial class PaperWindow
         ClearCapsuleInteractionKeyboardFocus();
     }
 
+    private void OnEdgeCapsuleWheelScrolled(int wheelNotches)
+    {
+        _controller.ScrollDeepCapsuleQueue(
+            _paper.CapsuleMonitorDeviceName,
+            MyDeepCapsuleEdge,
+            wheelNotches);
+    }
+
     private EdgeCapsuleDragWindow CreateDeepCapsuleFloatingDragHost(
         DeviceScreenPoint pointer,
         EdgeCapsuleFloatingShape shape)
@@ -135,6 +143,10 @@ public sealed partial class PaperWindow
             IconGap = CapsuleIconGap,
             RightPadding = CapsuleRightPadding,
             Icon = CapsuleIconText(),
+            IconKind = CurrentCapsuleIconKind(),
+            EmptyVisualMode = EffectiveEmptyCapsuleVisualMode(),
+            DistinguishEmptyEnabled = IsDistinguishEmptyCapsuleEnabled(),
+            Tag = _paper.Tag,
             Label = _controller.PaperCapsuleTitle(_paper),
             IconFontSize = CapsuleIconFontSizeForCurrentPaper(),
             LabelFontSize = CapsuleLabelFontSize,
@@ -145,6 +157,7 @@ public sealed partial class PaperWindow
             PaperBrush = PaperBrush,
             PaperBorderBrush = PaperBorderBrush,
             IconBrush = BrightWeakTextBrush,
+            TagForegroundBrush = TextBrush,
             LabelBrush = WeakTextBrush,
             OutlineBrush = Theme.CapsuleFocusBorderBrush,
             Topmost = _edgeCapsuleHost?.IsTopmost == true
@@ -431,9 +444,7 @@ public sealed partial class PaperWindow
         floatingHost.AnimateDockingHandoff(
             targetBounds,
             targetEdge,
-            _controller.State.EnableAnimations
-                ? DeepCapsuleDockingHandoffMilliseconds
-                : 1,
+            DeepCapsuleDockingHandoffMilliseconds,
             floatingSettled =>
             {
                 if (!ReferenceEquals(floatingHost, _deepCapsuleFloatingDragHost) ||
@@ -956,7 +967,8 @@ public sealed partial class PaperWindow
 
     private bool ShouldUnlockDeepCapsuleCrossQueueDrag(DeviceScreenPoint currentScreenPos)
     {
-        if (!TryGetEdgeCapsuleDragSession(out var session))
+        if (!_controller.State.AllowDeepCapsuleCrossEdgeDrag ||
+            !TryGetEdgeCapsuleDragSession(out var session))
         {
             return false;
         }
@@ -1050,11 +1062,11 @@ public sealed partial class PaperWindow
                 }
                 else
                 {
-                    _controller.ReorderDeepCapsule(_paper, DeepCapsuleDropIndexForCurrentPosition());
+                    // Released without reaching the opposite side or another monitor:
+                    // restore original queue order and fly back to the original slot.
+                    _controller.ArrangeDeepCapsules(animate: true);
                 }
-                shouldAnimateFloatingDrop =
-                    _controller.State.EnableAnimations &&
-                    _deepCapsuleFloatingDragHost != null;
+                shouldAnimateFloatingDrop = _deepCapsuleFloatingDragHost != null;
                 return;
             }
 

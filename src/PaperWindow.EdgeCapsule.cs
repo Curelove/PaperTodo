@@ -12,6 +12,7 @@ public sealed partial class PaperWindow
             return _edgeCapsuleHost;
         }
 
+        _liveIsEmpty = _controller.IsPaperEmpty(_paper);
         _edgeCapsuleHost = EdgeCapsuleHost.Create(new EdgeCapsuleHostOptions(
             WindowChromeMargin,
             CapsuleChromeCornerRadius,
@@ -37,13 +38,15 @@ public sealed partial class PaperWindow
             AppTypography.SymbolFontFamily,
             AppTypography.Language,
             _controller.FullscreenAvoidanceWindowForQueue(
-                _paper.CapsuleMonitorDeviceName) == IntPtr.Zero));
+                _paper.CapsuleMonitorDeviceName) == IntPtr.Zero,
+            CurrentCapsuleIconKind(),
+            EffectiveEmptyCapsuleVisualMode(),
+            IsDistinguishEmptyCapsuleEnabled()));
         var host = _edgeCapsuleHost;
         AttachDeepCapsuleSlotHostInput();
         host.AttachNativeHooks(
             OnDeepCapsuleSlotHostMessage,
             CloseDeepCapsuleSlotContextMenu);
-        UpdateDeepCapsuleSlotHostTheme();
         return host;
     }
 
@@ -96,13 +99,17 @@ public sealed partial class PaperWindow
             OnEdgeCapsulePointerMoved,
             OnEdgeCapsulePointerReleased,
             OnEdgeCapsuleCaptureLost,
-            OnEdgeCapsuleCloseInvoked));
-        _edgeCapsuleHost.SetContextMenu(BuildDeepCapsuleSlotContextMenu());
+            OnEdgeCapsuleCloseInvoked,
+            OnEdgeCapsuleWheelScrolled));
+        _edgeCapsuleHost.SetContextMenu(
+            GetOrCreateDeepCapsuleSlotContextMenu(),
+            PrepareDeepCapsuleSlotContextMenu);
         RefreshDeepCapsuleSlotLabel();
     }
 
     private void UpdateDeepCapsuleSlotHostTheme()
     {
+        _liveIsEmpty = _controller.IsPaperEmpty(_paper);
         _edgeCapsuleHost?.UpdateTheme(
             PaperBrush,
             PaperBorderBrush,
@@ -112,7 +119,10 @@ public sealed partial class PaperWindow
             TextBrush,
             WeakTextBrush,
             CapsuleIconText(),
-            CapsuleIconFontSizeForCurrentPaper());
+            CapsuleIconFontSizeForCurrentPaper(),
+            CurrentCapsuleIconKind(),
+            EffectiveEmptyCapsuleVisualMode(),
+            IsDistinguishEmptyCapsuleEnabled());
     }
 
     public void UpdateEdgeCapsuleCloseButtonMode()
@@ -134,9 +144,9 @@ public sealed partial class PaperWindow
         int durationMilliseconds = EdgeCapsuleLayout.SlotMoveMilliseconds,
         bool refreshLayout = false)
     {
-        animate = animate && _controller.State.EnableAnimations;
-        _edgeCapsule.RequestPresentation(animate
-            ? EdgeCapsuleMotion.Animate(reason, durationMilliseconds)
+        var scaledMs = animate ? AnimationHelper.ScaleDurationMs(durationMilliseconds, 35) : 0;
+        _edgeCapsule.RequestPresentation(scaledMs > 0
+            ? EdgeCapsuleMotion.Animate(reason, scaledMs)
             : EdgeCapsuleMotion.Snap(reason));
 
 
@@ -191,7 +201,8 @@ public sealed partial class PaperWindow
                     EdgeCapsuleLayout.HostCapacityWidth,
                     monitor.LocalWorkAreaDip.Width)),
             PaperLayoutDefaults.CapsuleHeight,
-            _controller.State.HideEdgeCapsuleCloseButtonOnHover));
+            _controller.State.HideEdgeCapsuleCloseButtonOnHover,
+            _controller.DeepCapsuleQueueScrollOffsetFor(_paper)));
     }
 
     private bool ApplyEdgeCapsulePresentationFrame(EdgeCapsulePresentationFrame frame)
@@ -304,7 +315,9 @@ public sealed partial class PaperWindow
             DeepCapsuleMonitorGeometry(),
             index,
             slotCount,
-            _controller.DeepCapsuleStartTopMarginFor(_paper));
+            _controller.DeepCapsuleStartTopMarginFor(_paper),
+            _edgeCapsule.Placement.VisualOffset,
+            _controller.DeepCapsuleQueueScrollOffsetFor(_paper));
     }
 
 }

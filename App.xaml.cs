@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using Application = System.Windows.Application;
@@ -36,17 +38,24 @@ public partial class App : Application
     private bool _singleInstanceCommandsReady;
     private SingleInstanceHelper? _singleInstance;
     private int _handlingGlobalException;
+    private int _terminalShutdownPrepared;
+    private volatile bool _isShuttingDownCleanly;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         var startupCommand = StartupCommand.Parse(e.Args);
+        if (!string.IsNullOrWhiteSpace(startupCommand.IsolatedDataDirectory))
+        {
+            AppDataDirectory.ConfigureIsolatedOverride(startupCommand.IsolatedDataDirectory);
+        }
         ApplyStartupCultureOverride(startupCommand.DefaultLanguage);
 
         // Register global unhandled exception handlers
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
 
-        _singleInstance = new SingleInstanceHelper("PaperTodo-SingleInstance-Mutex", "PaperTodo-SingleInstance-Activate");
+        var (mutexName, pipeName) = ResolveSingleInstanceNames();
+        _singleInstance = new SingleInstanceHelper(mutexName, pipeName);
         if (!_singleInstance.TryAcquire())
         {
             _singleInstance.SignalPrimaryInstance(e.Args);
@@ -206,8 +215,31 @@ public partial class App : Application
         }
     }
 
+    private static (string MutexName, string PipeName) ResolveSingleInstanceNames()
+    {
+        if (!AppDataDirectory.IsIsolated)
+        {
+            return ("PaperTodo-SingleInstance-Mutex", "PaperTodo-SingleInstance-Activate");
+        }
+
+        var normalized = Path.TrimEndingDirectorySeparator(AppDataDirectory.Current).ToUpperInvariant();
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..12];
+        return ($"PaperTodo-SingleInstance-Mutex-{hash}", $"PaperTodo-SingleInstance-Activate-{hash}");
+    }
+
     private void HandleGlobalException(Exception ex)
     {
+        // C++/CLI mixed assemblies (e.g. PresentationCore / DirectWriteForwarder) can raise a
+        // benign DllNotFoundException inside <CrtImplementationDetails>.ModuleUninitializer
+        // during final process teardown after PaperTodo has already saved state and disposed all
+        // runtime resources. Suppress exit-time teardown noise instead of popping an error dialog.
+        if ((_isShuttingDownCleanly || _controller is { IsRunning: false }) &&
+            IsBenignProcessExitModuleUnloadException(ex))
+        {
+            Environment.Exit(0);
+            return;
+        }
+
         if (Interlocked.Exchange(ref _handlingGlobalException, 1) != 0)
         {
             return;
@@ -354,9 +386,56 @@ public partial class App : Application
         File.AppendAllText(logPath, System.Text.Encoding.UTF8.GetString(buffer));
     }
 
+    private static bool IsBenignProcessExitModuleUnloadException(Exception? ex)
+    {
+        for (var current = ex; current != null; current = current.InnerException)
+        {
+            var trace = current.StackTrace ?? "";
+            var text = current.ToString();
+            if (current is DllNotFoundException &&
+                (trace.Contains("ModuleUninitializer", StringComparison.Ordinal) ||
+                 text.Contains("ModuleUninitializer", StringComparison.Ordinal) ||
+                 text.Contains("<CrtImplementationDetails>", StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal void PrepareForTerminalShutdown()
+    {
+        if (Interlocked.Exchange(ref _terminalShutdownPrepared, 1) != 0)
+        {
+            return;
+        }
+
+        _isShuttingDownCleanly = true;
+
+        // Data save, LMDB close, tray removal, window teardown, and child script shutdown have all
+        // completed by this point. Release the single-instance lock immediately so a third-party
+        // window hook (e.g. AquaSnap) wedging WPF's Application.DoShutdown() cannot block future launches.
+        _singleInstance?.Dispose();
+        _singleInstance = null;
+
+        var watchdog = new Thread(() =>
+        {
+            Thread.Sleep(3500);
+            Environment.Exit(0);
+        })
+        {
+            Name = "PaperTodo-ShutdownWatchdog",
+            IsBackground = true
+        };
+        watchdog.Start();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        _isShuttingDownCleanly = true;
         _singleInstance?.Dispose();
+        _singleInstance = null;
         _controller?.Dispose();
         base.OnExit(e);
     }

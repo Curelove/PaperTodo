@@ -1,15 +1,19 @@
 using System.Globalization;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Media.TextFormatting;
 using ICSharpCode.AvalonEdit;
 using ICSharpCode.AvalonEdit.Document;
+using ICSharpCode.AvalonEdit.Editing;
 using ICSharpCode.AvalonEdit.Rendering;
 using Brushes = System.Windows.Media.Brushes;
 using TextWrapping = System.Windows.TextWrapping;
@@ -18,8 +22,10 @@ namespace PaperTodo;
 
 public sealed partial class MarkdownTextBox : TextEditor
 {
-    private const int MaxSafePasteLength = 30000;
-    private const int MaxSafePasteLineLength = 6000;
+    public const int DefaultNoteMaxLength = 5_000_000;
+    public const int MaxSafePasteLength = 5_000_000;
+    public const int MaxSafePasteLineLength = 500_000;
+    internal const int MaxInlineMarkdownLineLength = 4096;
     private const int MaxClipboardEncodedImageBytes = 32 * 1024 * 1024;
     private const double ImageBlockVerticalPadding = 7;
     private const double ImageBlockHorizontalPadding = 2;
@@ -53,6 +59,7 @@ public sealed partial class MarkdownTextBox : TextEditor
     private readonly MarkdownListBulletRenderer _listBulletRenderer;
     private readonly MarkdownHorizontalRuleRenderer _horizontalRuleRenderer;
     private readonly MarkdownImageElementGenerator _imageElementGenerator;
+    private readonly NoteSearchHighlightRenderer _searchHighlightRenderer;
     private readonly FencedCodeStateCache _fencedCodeStateCache = new();
     private readonly MarkdownLineAnalysisCache _lineAnalysisCache;
     private bool _textLimitNoticeShown;
@@ -92,18 +99,33 @@ public sealed partial class MarkdownTextBox : TextEditor
         Options.EnableHyperlinks = false;
         Options.EnableEmailHyperlinks = false;
 
+        // Suspend WPF's DefaultTextStore on the outer TextEditor as well as TextArea so
+        // focusing MarkdownTextBox never activates the WPF TSF store over AvalonEdit's IMM32 context.
+        InputMethod.SetIsInputMethodSuspended(this, true);
+        InputMethod.SetIsInputMethodSuspended(TextArea, true);
+
         _markerColorizer = new MarkdownMarkerColorizer(this);
         _listBulletRenderer = new MarkdownListBulletRenderer(this);
         _horizontalRuleRenderer = new MarkdownHorizontalRuleRenderer(this);
         _imageElementGenerator = new MarkdownImageElementGenerator(this);
+        _searchHighlightRenderer = new NoteSearchHighlightRenderer(this);
         _lineAnalysisCache = new MarkdownLineAnalysisCache(this);
         TextArea.TextView.ElementGenerators.Add(_imageElementGenerator);
         TextArea.TextView.BackgroundRenderers.Add(new MarkdownBlockBackgroundRenderer(this));
+        TextArea.TextView.BackgroundRenderers.Add(_searchHighlightRenderer);
         TextArea.TextView.BackgroundRenderers.Add(_listBulletRenderer);
         TextArea.TextView.BackgroundRenderers.Add(_horizontalRuleRenderer);
         TextArea.TextView.LineTransformers.Add(_markerColorizer);
         // Rebuild viewport pin set after visual lines change so on-screen decodes skip LRU eviction.
         TextArea.TextView.VisualLinesChanged += (_, _) => QueueRefreshViewportProtectedBitmaps();
+        TextArea.GotKeyboardFocus += (_, _) => EnsureImeReady();
+        TextArea.Caret.PositionChanged += (_, _) =>
+        {
+            if (TextArea.IsKeyboardFocused && !_isPreviewMode && !IsReadOnly)
+            {
+                UpdateAvalonEditImeCompositionWindow();
+            }
+        };
         DataObject.AddPastingHandler(this, OnPaste);
         Document.Changing += OnDocumentChanging;
         Document.Changed += OnDocumentChanged;
@@ -131,10 +153,33 @@ public sealed partial class MarkdownTextBox : TextEditor
         set => WordWrap = value != TextWrapping.NoWrap;
     }
 
+    public int DocumentTextLength => Document?.TextLength ?? 0;
+
     public int CaretIndex
     {
         get => CaretOffset;
-        set => CaretOffset = Math.Clamp(value, 0, Text.Length);
+        set => CaretOffset = Math.Clamp(value, 0, DocumentTextLength);
+    }
+
+    public bool IsDocumentBlank()
+    {
+        var document = Document;
+        if (document == null || document.TextLength <= 0)
+        {
+            return true;
+        }
+
+        var length = document.TextLength;
+        for (var i = 0; i < length; i++)
+        {
+            var ch = document.GetCharAt(i);
+            if (!char.IsWhiteSpace(ch) && ch != MarkdownImageReferences.RenderMarker)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public Brush? CaretBrush
@@ -186,6 +231,38 @@ public sealed partial class MarkdownTextBox : TextEditor
 
     private string _markdownRenderMode = MarkdownRenderModes.Enhanced;
 
+    private static readonly FieldInfo? TextAreaImeField =
+        typeof(TextArea).GetField("ime", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly Type? AvalonEditImeSupportType =
+        typeof(TextArea).Assembly.GetType("ICSharpCode.AvalonEdit.Editing.ImeSupport");
+    private static readonly MethodInfo? ImeSupportUpdateImeEnabledMethod =
+        AvalonEditImeSupportType?.GetMethod("UpdateImeEnabled", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly MethodInfo? ImeSupportUpdateCompositionWindowMethod =
+        AvalonEditImeSupportType?.GetMethod("UpdateCompositionWindow", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly MethodInfo? ImeSupportClearContextMethod =
+        AvalonEditImeSupportType?.GetMethod("ClearContext", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly MethodInfo? ImeSupportCreateContextMethod =
+        AvalonEditImeSupportType?.GetMethod("CreateContext", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo? ImeSupportCurrentContextField =
+        AvalonEditImeSupportType?.GetField("currentContext", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly Type? AvalonEditImeNativeWrapperType =
+        typeof(TextArea).Assembly.GetType("ICSharpCode.AvalonEdit.Editing.ImeNativeWrapper");
+    private static readonly MethodInfo? GetTextFrameworkThreadManagerMethod =
+        AvalonEditImeNativeWrapperType?.GetMethod("GetTextFrameworkThreadManager", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly MethodInfo? TfThreadMgrSetFocusMethod =
+        AvalonEditImeNativeWrapperType?.GetNestedType("ITfThreadMgr", BindingFlags.NonPublic | BindingFlags.Public)
+            ?.GetMethod("SetFocus", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    [DllImport("imm32.dll")]
+    private static extern IntPtr ImmGetContext(IntPtr hWnd);
+
+    [DllImport("imm32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+
+    [DllImport("imm32.dll")]
+    private static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
+
     public void SetPreviewMode(bool isPreviewMode)
     {
         if (_previewModeInitialized && _isPreviewMode == isPreviewMode)
@@ -200,6 +277,103 @@ public sealed partial class MarkdownTextBox : TextEditor
         TextArea.Focusable = !isPreviewMode;
         SetInteractionCursor(isPreviewMode ? Cursors.Arrow : Cursors.IBeam);
         RefreshVisualStyle();
+        if (!isPreviewMode && TextArea.IsKeyboardFocused)
+        {
+            EnsureImeReady();
+        }
+    }
+
+    public bool FocusEditor()
+    {
+        if (_isPreviewMode)
+        {
+            return false;
+        }
+
+        var focused = TextArea.IsKeyboardFocused || TextArea.Focus() || Focus();
+        EnsureImeReady();
+        return focused;
+    }
+
+    protected override void OnGotKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnGotKeyboardFocus(e);
+        if (!_isPreviewMode && !IsReadOnly)
+        {
+            EnsureImeReady();
+        }
+    }
+
+    internal void EnsureImeReady()
+    {
+        if (_isPreviewMode || IsReadOnly || !Options.EnableImeSupport || !TextArea.IsKeyboardFocused)
+        {
+            return;
+        }
+
+        try
+        {
+            var ime = TextAreaImeField?.GetValue(TextArea);
+            if (ime != null)
+            {
+                ImeSupportUpdateImeEnabledMethod?.Invoke(ime, null);
+                if (PresentationSource.FromVisual(TextArea) is HwndSource { IsDisposed: false, Handle: var hwnd } &&
+                    hwnd != IntPtr.Zero)
+                {
+                    var currentContext = ImeSupportCurrentContextField?.GetValue(ime) is IntPtr ctx
+                        ? ctx
+                        : IntPtr.Zero;
+                    if (currentContext == IntPtr.Zero)
+                    {
+                        ImeSupportClearContextMethod?.Invoke(ime, null);
+                        ImeSupportCreateContextMethod?.Invoke(ime, null);
+                        currentContext = ImeSupportCurrentContextField?.GetValue(ime) is IntPtr recreatedCtx
+                            ? recreatedCtx
+                            : IntPtr.Zero;
+                    }
+
+                    if (currentContext != IntPtr.Zero)
+                    {
+                        var activeContext = ImmGetContext(hwnd);
+                        if (activeContext != IntPtr.Zero)
+                        {
+                            _ = ImmReleaseContext(hwnd, activeContext);
+                        }
+                        if (activeContext != currentContext)
+                        {
+                            _ = ImmAssociateContext(hwnd, currentContext);
+                        }
+                    }
+
+                    var threadMgr = GetTextFrameworkThreadManagerMethod?.Invoke(null, null);
+                    if (threadMgr != null)
+                    {
+                        TfThreadMgrSetFocusMethod?.Invoke(threadMgr, [IntPtr.Zero]);
+                    }
+                }
+
+                ImeSupportUpdateCompositionWindowMethod?.Invoke(ime, null);
+            }
+        }
+        catch
+        {
+            // Best-effort synchronization with AvalonEdit's internal IMM32/TSF bridge.
+        }
+    }
+
+    private void UpdateAvalonEditImeCompositionWindow()
+    {
+        try
+        {
+            var ime = TextAreaImeField?.GetValue(TextArea);
+            if (ime != null)
+            {
+                ImeSupportUpdateCompositionWindowMethod?.Invoke(ime, null);
+            }
+        }
+        catch
+        {
+        }
     }
 
     public void SetMarkdownRenderMode(string mode)
@@ -275,14 +449,7 @@ public sealed partial class MarkdownTextBox : TextEditor
     private void RefreshTextView()
     {
         var textView = TextArea.TextView;
-        if (Document != null && Document.TextLength > 0)
-        {
-            textView.Redraw(0, Document.TextLength, System.Windows.Threading.DispatcherPriority.Render);
-        }
-        else
-        {
-            textView.Redraw(System.Windows.Threading.DispatcherPriority.Render);
-        }
+        textView.Redraw(System.Windows.Threading.DispatcherPriority.Render);
         textView.InvalidateMeasure();
         textView.InvalidateArrange();
 
@@ -293,9 +460,11 @@ public sealed partial class MarkdownTextBox : TextEditor
         }
 
         textView.InvalidateLayer(KnownLayer.Background);
+        textView.InvalidateLayer(KnownLayer.Selection);
         textView.InvalidateLayer(KnownLayer.Text);
         textView.InvalidateLayer(KnownLayer.Caret);
         textView.InvalidateLayer(KnownLayer.Background, System.Windows.Threading.DispatcherPriority.Render);
+        textView.InvalidateLayer(KnownLayer.Selection, System.Windows.Threading.DispatcherPriority.Render);
         textView.InvalidateLayer(KnownLayer.Text, System.Windows.Threading.DispatcherPriority.Render);
         textView.InvalidateLayer(KnownLayer.Caret, System.Windows.Threading.DispatcherPriority.Render);
         textView.InvalidateVisual();
@@ -318,7 +487,7 @@ public sealed partial class MarkdownTextBox : TextEditor
             : prefix + selected + suffix;
 
         SelectedText = replacement;
-        Focus();
+        FocusEditor();
 
         if (length == 0)
         {
@@ -387,7 +556,7 @@ public sealed partial class MarkdownTextBox : TextEditor
         var markdown = $"[{selected}](https://)";
 
         SelectedText = markdown;
-        Focus();
+        FocusEditor();
 
         var urlStart = start + markdown.LastIndexOf("https://", StringComparison.Ordinal);
         Select(urlStart, "https://".Length);
@@ -395,14 +564,16 @@ public sealed partial class MarkdownTextBox : TextEditor
 
     public void InsertLinePrefix(string prefix)
     {
-        var start = SelectionStart;
-        var lineStart = Text.LastIndexOf('\n', Math.Max(0, start - 1));
-        lineStart = lineStart < 0 ? 0 : lineStart + 1;
+        var docLength = DocumentTextLength;
+        var start = Math.Clamp(SelectionStart, 0, docLength);
+        var lineStart = Document != null && docLength > 0
+            ? Document.GetLineByOffset(start).Offset
+            : 0;
 
         Select(lineStart, 0);
         SelectedText = prefix;
 
-        Focus();
+        FocusEditor();
         Select(start + prefix.Length, 0);
     }
 
@@ -479,7 +650,7 @@ public sealed partial class MarkdownTextBox : TextEditor
                 return false;
             }
 
-            charIndex = Math.Clamp(Document.GetOffset(position.Value.Location), 0, Text.Length);
+            charIndex = Math.Clamp(Document.GetOffset(position.Value.Location), 0, Document.TextLength);
             return true;
         }
         catch
@@ -653,10 +824,10 @@ public sealed partial class MarkdownTextBox : TextEditor
         anchor.SurviveDeletion = false;
         _selectedImageReferenceAnchor = anchor;
         _selectedImageId = imageId;
-        Focus();
         Select(line.Offset, 0);
         CaretBrush = Brushes.Transparent;
         TextArea.Caret.DesiredXPos = double.NaN;
+        FocusEditor();
         if (previousLineNumber.HasValue)
         {
             QueueImageLineRedraw(previousLineNumber.Value);
@@ -702,7 +873,7 @@ public sealed partial class MarkdownTextBox : TextEditor
         }
     }
 
-    private bool HasSelectedImageReference =>
+    internal bool HasSelectedImageReference =>
         _selectedImageReferenceAnchor is { IsDeleted: false } &&
         !string.IsNullOrWhiteSpace(_selectedImageId);
 
@@ -785,7 +956,6 @@ public sealed partial class MarkdownTextBox : TextEditor
             return;
         }
 
-        Focus();
         safeOffset = Math.Clamp(safeOffset, 0, Document.TextLength);
         CaretOffset = safeOffset;
         Select(safeOffset, 0);
@@ -795,6 +965,7 @@ public sealed partial class MarkdownTextBox : TextEditor
             TextArea.Caret.VisualColumn = 0;
         }
         TextArea.Caret.DesiredXPos = double.NaN;
+        FocusEditor();
     }
 
     private int EnsureImageCaretLine(int caretOffset)
@@ -820,7 +991,7 @@ public sealed partial class MarkdownTextBox : TextEditor
         {
             var newLine = NewLineTextFor(line);
             // The trailing delimiter is structural and is excluded by CurrentTextLengthLimit().
-            if (MaxLength > 0 && Text.Length > MaxLength)
+            if (MaxLength > 0 && Document.TextLength > MaxLength)
             {
                 return caretOffset;
             }
@@ -835,7 +1006,7 @@ public sealed partial class MarkdownTextBox : TextEditor
             TryGetImageReferenceForLine(line, out _, out _))
         {
             var newLine = NewLineTextFor(line.PreviousLine);
-            if (MaxLength <= 0 || Text.Length + newLine.Length <= CurrentTextLengthLimit())
+            if (MaxLength <= 0 || Document.TextLength + newLine.Length <= CurrentTextLengthLimit())
             {
                 Document.Insert(caretOffset, newLine);
             }
@@ -888,10 +1059,9 @@ public sealed partial class MarkdownTextBox : TextEditor
                             Length = link.End - link.Start
                         };
 
-                        foreach (var rect in BackgroundGeometryBuilder.GetRectsForSegment(textView, segment, true))
+                        foreach (var rect in BackgroundGeometryBuilder.GetRectsForSegment(textView, segment, false))
                         {
-                            var hitRect = new Rect(rect.X - 2, rect.Y - 2, rect.Width + 4, rect.Height + 4);
-                            if (hitRect.Contains(point))
+                            if (rect.Contains(point))
                             {
                                 url = link.Url;
                                 return true;
@@ -954,14 +1124,9 @@ public sealed partial class MarkdownTextBox : TextEditor
                         foreach (var rect in BackgroundGeometryBuilder.GetRectsForSegment(
                                      textView,
                                      segment,
-                                     true))
+                                     false))
                         {
-                            var hitRect = new Rect(
-                                rect.X - 2,
-                                rect.Y - 2,
-                                rect.Width + 4,
-                                rect.Height + 4);
-                            if (hitRect.Contains(point))
+                            if (rect.Contains(point))
                             {
                                 url = link.Url;
                                 return true;
@@ -1615,7 +1780,16 @@ public sealed partial class MarkdownTextBox : TextEditor
 
     private int CurrentTextLengthLimit()
     {
-        return TextLengthLimitFor(Text);
+        var document = Document;
+        if (MaxLength <= 0 || document == null || document.TextLength <= 0)
+        {
+            return MaxLength;
+        }
+
+        var structuralDelimiterLength = TrailingImageReferenceDelimiterLength(document);
+        return MaxLength > int.MaxValue - structuralDelimiterLength
+            ? int.MaxValue
+            : MaxLength + structuralDelimiterLength;
     }
 
     private int TextLengthLimitFor(string text)
@@ -1629,6 +1803,29 @@ public sealed partial class MarkdownTextBox : TextEditor
         return MaxLength > int.MaxValue - structuralDelimiterLength
             ? int.MaxValue
             : MaxLength + structuralDelimiterLength;
+    }
+
+    private static int TrailingImageReferenceDelimiterLength(TextDocument document)
+    {
+        if (document.LineCount < 2)
+        {
+            return 0;
+        }
+
+        var lastLine = document.GetLineByNumber(document.LineCount);
+        if (lastLine.Length != 0 || lastLine.PreviousLine is not { } previousLine)
+        {
+            return 0;
+        }
+
+        if (previousLine.DelimiterLength <= 0 || previousLine.Length is <= 0 or > 512)
+        {
+            return 0;
+        }
+
+        return MarkdownImageReferences.TryParseReferenceLine(document.GetText(previousLine), out _)
+            ? previousLine.DelimiterLength
+            : 0;
     }
 
     private static int TrailingImageReferenceDelimiterLength(string text)
@@ -1820,9 +2017,10 @@ public sealed partial class MarkdownTextBox : TextEditor
             return true;
         }
 
-        var start = Math.Clamp(SelectionStart, 0, Text.Length);
-        var selectedLength = Math.Clamp(SelectionLength, 0, Text.Length - start);
-        var projectedLength = checked(Text.Length - selectedLength + replacement.Length);
+        var currentLength = DocumentTextLength;
+        var start = Math.Clamp(SelectionStart, 0, currentLength);
+        var selectedLength = Math.Clamp(SelectionLength, 0, currentLength - start);
+        var projectedLength = checked(currentLength - selectedLength + replacement.Length);
         if (projectedLength <= MaxLength)
         {
             return true;
@@ -1831,7 +2029,7 @@ public sealed partial class MarkdownTextBox : TextEditor
         // Never make an already-oversized legacy note larger, but always permit an edit that
         // reduces or preserves its length. Most importantly, never "repair" it by deleting a
         // different part of the document after the edit has happened.
-        if (Text.Length > CurrentTextLengthLimit() && projectedLength <= Text.Length)
+        if (currentLength > CurrentTextLengthLimit() && projectedLength <= currentLength)
         {
             return true;
         }
@@ -1993,7 +2191,7 @@ public sealed partial class MarkdownTextBox : TextEditor
         }
 
         var insertion = NewLineTextFor(line) + continuation;
-        if (MaxLength > 0 && Text.Length + insertion.Length > MaxLength)
+        if (MaxLength > 0 && DocumentTextLength + insertion.Length > MaxLength)
         {
             return false;
         }
@@ -2205,9 +2403,41 @@ public sealed partial class MarkdownTextBox : TextEditor
         }
 
         var text = clipboardText;
+        var containsImageReference = MarkdownImageReferences.Enumerate(text).Any();
+        if (!containsImageReference)
+        {
+            var document = Document;
+            var documentLength = document?.TextLength ?? 0;
+            var selectionStart = Math.Clamp(SelectionStart, 0, documentLength);
+            var plainSelectedLength = Math.Clamp(SelectionLength, 0, documentLength - selectionStart);
+            var fastBlockPasteText = EnsureImageReferencePasteIsBlockFast(
+                text,
+                document,
+                selectionStart,
+                plainSelectedLength);
+            if (!TryBuildSafePasteText(fastBlockPasteText, plainSelectedLength, out var plainPasteText))
+            {
+                e.CancelCommand();
+                PasteRejected?.Invoke();
+                return;
+            }
+
+            if (string.Equals(plainPasteText, clipboardText, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            var plainData = new DataObject();
+            plainData.SetData(DataFormats.UnicodeText, plainPasteText);
+            plainData.SetData(DataFormats.Text, plainPasteText);
+            e.DataObject = plainData;
+            e.FormatToApply = DataFormats.UnicodeText;
+            QueuePostPasteRefresh();
+            return;
+        }
+
         var replacementTarget = CaptureDocumentReplacementTarget();
         var selectedLength = replacementTarget.SelectionLength;
-        var containsImageReference = MarkdownImageReferences.Enumerate(text).Any();
         var blockPasteText = EnsureImageReferencePasteIsBlock(text, replacementTarget);
         string pasteText;
         if (containsImageReference)
@@ -2275,7 +2505,7 @@ public sealed partial class MarkdownTextBox : TextEditor
                 var caret = CommitDocumentReplacement(replacementTarget, pasteText);
                 CaretIndex = caret;
                 Select(caret, 0);
-                Focus();
+                FocusEditor();
                 QueuePostPasteRefresh();
             }
             catch (Exception ex)
@@ -2297,6 +2527,51 @@ public sealed partial class MarkdownTextBox : TextEditor
         e.DataObject = data;
         e.FormatToApply = DataFormats.UnicodeText;
         QueuePostPasteRefresh();
+    }
+
+    private static string EnsureImageReferencePasteIsBlockFast(
+        string pasteText,
+        TextDocument? document,
+        int selectionStart,
+        int selectionLength)
+    {
+        if (string.IsNullOrWhiteSpace(pasteText) ||
+            pasteText.IndexOf("![", StringComparison.Ordinal) < 0)
+        {
+            return pasteText;
+        }
+
+        var firstLineEnd = pasteText.IndexOfAny(['\r', '\n']);
+        var firstLine = firstLineEnd < 0 ? pasteText : pasteText[..firstLineEnd];
+        var lastLineStart = pasteText.LastIndexOfAny(['\r', '\n']) + 1;
+        var lastLine = pasteText[lastLineStart..];
+        var documentLength = document?.TextLength ?? 0;
+        var selectionEnd = selectionStart + selectionLength;
+        var needsLeadingNewLine =
+            MarkdownImageReferences.TryParseReferenceLine(firstLine, out _) &&
+            selectionStart > 0 &&
+            document != null &&
+            document.GetCharAt(selectionStart - 1) is not '\r' and not '\n';
+        var needsTrailingNewLine =
+            MarkdownImageReferences.TryParseReferenceLine(lastLine, out _) &&
+            (selectionEnd >= documentLength ||
+                (document != null && document.GetCharAt(selectionEnd) is not '\r' and not '\n'));
+        if (!needsLeadingNewLine && !needsTrailingNewLine)
+        {
+            return pasteText;
+        }
+
+        var builder = new StringBuilder(pasteText.Length + Environment.NewLine.Length * 2);
+        if (needsLeadingNewLine)
+        {
+            builder.Append(Environment.NewLine);
+        }
+        builder.Append(pasteText);
+        if (needsTrailingNewLine)
+        {
+            builder.Append(Environment.NewLine);
+        }
+        return builder.ToString();
     }
 
     private static string EnsureImageReferencePasteIsBlock(
@@ -2447,7 +2722,7 @@ public sealed partial class MarkdownTextBox : TextEditor
             return false;
         }
 
-        var candidateLength = Text.Length - Math.Max(0, selectedLength) + text.Length;
+        var candidateLength = (long)DocumentTextLength - Math.Max(0, selectedLength) + text.Length;
         return MaxLength <= 0 || candidateLength <= CurrentTextLengthLimit();
     }
 
@@ -3465,59 +3740,70 @@ public sealed partial class MarkdownTextBox : TextEditor
 
     private sealed class FencedCodeStateCache
     {
-        private readonly Dictionary<int, MarkdownFencedCodeState> _stateBeforeLine = new();
+        // Index (lineNumber - 1) stores the fenced-code state immediately BEFORE lineNumber.
+        private readonly List<MarkdownFencedCodeState> _stateBeforeLine = new();
         private IDocument? _document;
-        private int _maxCachedLineNumber = 1;
 
         public void InvalidateFromLine(int changedLine)
         {
-            if (_document == null)
+            if (_document == null || _stateBeforeLine.Count == 0)
             {
                 return;
             }
 
-            var keepThroughLine = Math.Max(1, changedLine);
-            for (var lineNumber = _maxCachedLineNumber; lineNumber > keepThroughLine; lineNumber--)
+            var keepCount = Math.Clamp(changedLine, 1, _stateBeforeLine.Count);
+            if (keepCount < _stateBeforeLine.Count)
             {
-                _stateBeforeLine.Remove(lineNumber);
+                _stateBeforeLine.RemoveRange(keepCount, _stateBeforeLine.Count - keepCount);
             }
-
-            _maxCachedLineNumber = Math.Min(_maxCachedLineNumber, keepThroughLine);
         }
 
         public MarkdownFencedCodeState GetStateBeforeLine(IDocument document, DocumentLine line)
         {
-            if (!ReferenceEquals(_document, document))
+            if (!ReferenceEquals(_document, document) || _stateBeforeLine.Count == 0)
             {
                 _document = document;
                 _stateBeforeLine.Clear();
-                _stateBeforeLine[1] = default;
-                _maxCachedLineNumber = 1;
+                _stateBeforeLine.Add(default);
             }
 
             var lineNumber = Math.Max(1, line.LineNumber);
-            if (_stateBeforeLine.TryGetValue(lineNumber, out var cached))
+            if (lineNumber <= _stateBeforeLine.Count)
             {
-                return cached;
+                return _stateBeforeLine[lineNumber - 1];
             }
 
-            var nearestLine = Math.Min(_maxCachedLineNumber, lineNumber);
-            var state = _stateBeforeLine.TryGetValue(nearestLine, out var nearestState)
-                ? nearestState
-                : default;
-
-            for (var number = nearestLine; number < lineNumber; number++)
+            var state = _stateBeforeLine[^1];
+            for (var number = _stateBeforeLine.Count; number < lineNumber; number++)
             {
                 var current = document.GetLineByNumber(number);
-                _ = MarkdownFencedCodeScanner.ClassifyLine(
-                    document.GetText(current),
-                    state,
-                    out var stateAfterLine);
-                state = stateAfterLine;
-                _stateBeforeLine[number + 1] = state;
+                if (current.Length is >= 3 and <= 512)
+                {
+                    _ = MarkdownFencedCodeScanner.ClassifyLine(
+                        document.GetText(current),
+                        state,
+                        out var stateAfterLine);
+                    state = stateAfterLine;
+                }
+                else if (current.Length > 512)
+                {
+                    // Check up to 3 leading spaces + marker run; a 512+ char line can only open/close
+                    // a fence if its prefix starts with ``` or ~~~.
+                    var prefix = document.GetText(current.Offset, 8);
+                    if (prefix.AsSpan().TrimStart(' ').StartsWith("```", StringComparison.Ordinal) ||
+                        prefix.AsSpan().TrimStart(' ').StartsWith("~~~", StringComparison.Ordinal))
+                    {
+                        _ = MarkdownFencedCodeScanner.ClassifyLine(
+                            document.GetText(current),
+                            state,
+                            out var stateAfterLongLine);
+                        state = stateAfterLongLine;
+                    }
+                }
+
+                _stateBeforeLine.Add(state);
             }
 
-            _maxCachedLineNumber = Math.Max(_maxCachedLineNumber, lineNumber);
             return state;
         }
     }
@@ -4135,7 +4421,8 @@ public sealed partial class MarkdownTextBox : TextEditor
                     var analysis = _owner.GetLineAnalysis(document, line);
                     var text = analysis.Text;
                     var style = analysis.Style;
-                    if (style.Kind is not (MarkdownLineKind.CodeBlock or MarkdownLineKind.CodeFence))
+                    if (style.Kind is not (MarkdownLineKind.CodeBlock or MarkdownLineKind.CodeFence) &&
+                        text.Length <= MaxInlineMarkdownLineLength)
                     {
                         foreach (var span in EnumerateClosedInlineCodeSpans(text))
                         {
@@ -4463,6 +4750,14 @@ public sealed partial class MarkdownTextBox : TextEditor
             if (style.Kind == MarkdownLineKind.CodeBlock)
             {
                 MarkCode(line, 0, text.Length, Theme.TextBrush);
+                return;
+            }
+
+            // Protect WPF VisualLineElements & TextFormatter from O(L^2) inline span splitting
+            // when a single paragraph/JSON/log line exceeds 4096 characters.
+            if (text.Length > MaxInlineMarkdownLineLength)
+            {
+                MarkCheckbox(line, text, style, Theme.ActiveBrush, code);
                 return;
             }
 

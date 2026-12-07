@@ -61,7 +61,8 @@ internal readonly record struct EdgeCapsuleLayoutSnapshot(
     double MaximumCloseWidthDip,
     double HostWidthDip,
     double HeightDip,
-    bool CloseSegmentActsAsContent)
+    bool CloseSegmentActsAsContent,
+    bool ClippedByScroll = false)
 {
     public bool IsUsable =>
         !Monitor.WorkArea.IsEmpty &&

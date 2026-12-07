@@ -20,6 +20,65 @@ internal static class WindowWorkAreaHelper
         }
     }
 
+    private static Rect FallbackWorkAreaDip() => SystemParameters.WorkArea;
+
+    private static NativeRect ResolveMonitorWorkArea(IntPtr monitorHandle, NativeRect liveWorkArea) =>
+        liveWorkArea;
+
+    public static bool HasAdjacentMonitorOnEdge(MonitorGeometry target, EdgeCapsuleEdge edge)
+    {
+        if (!TryEnumerateMonitors(out var monitors) || monitors.Count <= 1)
+        {
+            return false;
+        }
+
+        var requestedName = (target.DeviceName ?? "").Trim();
+        var self = string.IsNullOrEmpty(requestedName)
+            ? monitors.FirstOrDefault(entry => entry.IsPrimary)
+            : monitors.FirstOrDefault(entry => string.Equals(entry.DeviceName, requestedName, StringComparison.Ordinal));
+        if (self.Handle == IntPtr.Zero)
+        {
+            self = monitors.FirstOrDefault(entry => entry.IsPrimary);
+            if (self.Handle == IntPtr.Zero)
+            {
+                return false;
+            }
+        }
+
+        const int seamTolerancePx = 12;
+        const int minVerticalOverlapPx = 64;
+        foreach (var other in monitors)
+        {
+            if (other.Handle == self.Handle)
+            {
+                continue;
+            }
+
+            var overlapY = Math.Min(self.MonitorBounds.Bottom, other.MonitorBounds.Bottom) -
+                           Math.Max(self.MonitorBounds.Top, other.MonitorBounds.Top);
+            if (overlapY < minVerticalOverlapPx)
+            {
+                continue;
+            }
+
+            if (edge == EdgeCapsuleEdge.Left &&
+                other.MonitorBounds.Left < self.MonitorBounds.Left &&
+                other.MonitorBounds.Right >= self.MonitorBounds.Left - seamTolerancePx)
+            {
+                return true;
+            }
+
+            if (edge == EdgeCapsuleEdge.Right &&
+                other.MonitorBounds.Right > self.MonitorBounds.Right &&
+                other.MonitorBounds.Left <= self.MonitorBounds.Right + seamTolerancePx)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static Rect WorkAreaFor(Rect dipRect)
     {
         if (dipRect.IsEmpty ||
@@ -28,7 +87,7 @@ internal static class WindowWorkAreaHelper
             double.IsInfinity(dipRect.Left) ||
             double.IsInfinity(dipRect.Top))
         {
-            return SystemParameters.WorkArea;
+            return FallbackWorkAreaDip();
         }
 
         try
@@ -37,7 +96,7 @@ internal static class WindowWorkAreaHelper
             var monitor = MonitorFromRect(ref nativeRect, MonitorDefaultToNearest);
             if (monitor == IntPtr.Zero)
             {
-                return SystemParameters.WorkArea;
+                return FallbackWorkAreaDip();
             }
 
             var info = new MonitorInfo
@@ -46,14 +105,14 @@ internal static class WindowWorkAreaHelper
             };
             if (!GetMonitorInfo(monitor, ref info) || info.WorkArea.IsEmpty)
             {
-                return SystemParameters.WorkArea;
+                return FallbackWorkAreaDip();
             }
 
-            return DeviceRectToDip(info.WorkArea);
+            return DeviceRectToDip(ResolveMonitorWorkArea(monitor, info.WorkArea));
         }
         catch
         {
-            return SystemParameters.WorkArea;
+            return FallbackWorkAreaDip();
         }
     }
 
@@ -61,7 +120,7 @@ internal static class WindowWorkAreaHelper
     {
         if (window == null)
         {
-            return SystemParameters.WorkArea;
+            return FallbackWorkAreaDip();
         }
 
         try
@@ -69,13 +128,13 @@ internal static class WindowWorkAreaHelper
             var handle = new WindowInteropHelper(window).Handle;
             if (handle == IntPtr.Zero)
             {
-                return SystemParameters.WorkArea;
+                return FallbackWorkAreaDip();
             }
 
             var monitor = MonitorFromWindow(handle, MonitorDefaultToNearest);
             if (monitor == IntPtr.Zero)
             {
-                return SystemParameters.WorkArea;
+                return FallbackWorkAreaDip();
             }
 
             var info = new MonitorInfo
@@ -84,14 +143,14 @@ internal static class WindowWorkAreaHelper
             };
             if (!GetMonitorInfo(monitor, ref info) || info.WorkArea.IsEmpty)
             {
-                return SystemParameters.WorkArea;
+                return FallbackWorkAreaDip();
             }
 
-            return DeviceRectToDip(window, info.WorkArea);
+            return DeviceRectToDip(window, ResolveMonitorWorkArea(monitor, info.WorkArea));
         }
         catch
         {
-            return SystemParameters.WorkArea;
+            return FallbackWorkAreaDip();
         }
     }
 
@@ -124,6 +183,42 @@ internal static class WindowWorkAreaHelper
         try
         {
             var monitor = MonitorFromWindow(windowHandle, MonitorDefaultToNearest);
+            if (monitor == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
+            if (!GetMonitorInfoEx(monitor, ref info))
+            {
+                return false;
+            }
+
+            deviceName = info.DeviceNameString;
+            return !string.IsNullOrEmpty(deviceName);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryGetMonitorDeviceNameForDipRect(Rect dipRect, out string deviceName)
+    {
+        deviceName = "";
+        if (dipRect.IsEmpty ||
+            double.IsNaN(dipRect.Left) ||
+            double.IsNaN(dipRect.Top) ||
+            double.IsInfinity(dipRect.Left) ||
+            double.IsInfinity(dipRect.Top))
+        {
+            return false;
+        }
+
+        try
+        {
+            var nativeRect = DipRectToDevice(dipRect);
+            var monitor = MonitorFromRect(ref nativeRect, MonitorDefaultToNearest);
             if (monitor == IntPtr.Zero)
             {
                 return false;
@@ -252,7 +347,7 @@ internal static class WindowWorkAreaHelper
                 return null;
             }
 
-            return (info.DeviceNameString, DeviceRectToDip(info.WorkArea));
+            return (info.DeviceNameString, DeviceRectToDip(ResolveMonitorWorkArea(monitor, info.WorkArea)));
         }
         catch
         {
@@ -361,13 +456,14 @@ internal static class WindowWorkAreaHelper
                 (scaleX, scaleY) = SystemDpiScale();
             }
 
+            var resolvedWorkArea = ResolveMonitorWorkArea(monitor, info.WorkArea);
             geometry = new MonitorGeometry(
                 info.DeviceNameString,
                 new DeviceScreenRect(
-                    info.WorkArea.Left,
-                    info.WorkArea.Top,
-                    info.WorkArea.Right,
-                    info.WorkArea.Bottom),
+                    resolvedWorkArea.Left,
+                    resolvedWorkArea.Top,
+                    resolvedWorkArea.Right,
+                    resolvedWorkArea.Bottom),
                 scaleX,
                 scaleY);
             return true;
@@ -458,6 +554,7 @@ internal static class WindowWorkAreaHelper
         geometry = CreateMonitorGeometry(CreateMonitorEntry(
             handle,
             info.DeviceNameString,
+            info.Monitor,
             info.WorkArea,
             (info.Flags & MonitorInfoPrimary) != 0), dpiWindow);
         return true;
@@ -485,6 +582,7 @@ internal static class WindowWorkAreaHelper
                         results.Add(CreateMonitorEntry(
                             hMonitor,
                             info.DeviceNameString,
+                            info.Monitor,
                             info.WorkArea,
                             (info.Flags & MonitorInfoPrimary) != 0));
                     }
@@ -512,6 +610,7 @@ internal static class WindowWorkAreaHelper
     private static MonitorEntry CreateMonitorEntry(
         IntPtr handle,
         string deviceName,
+        NativeRect monitorBounds,
         NativeRect workArea,
         bool isPrimary)
     {
@@ -530,7 +629,7 @@ internal static class WindowWorkAreaHelper
             (scaleX, scaleY) = SystemDpiScale();
         }
 
-        return new MonitorEntry(handle, deviceName, workArea, isPrimary, scaleX, scaleY);
+        return new MonitorEntry(handle, deviceName, monitorBounds, workArea, isPrimary, scaleX, scaleY);
     }
 
     private static MonitorGeometry CreateMonitorGeometry(MonitorEntry monitor, Window? dpiWindow)
@@ -592,6 +691,7 @@ internal static class WindowWorkAreaHelper
     private readonly record struct MonitorEntry(
         IntPtr Handle,
         string DeviceName,
+        NativeRect MonitorBounds,
         NativeRect WorkArea,
         bool IsPrimary,
         double DpiScaleX,

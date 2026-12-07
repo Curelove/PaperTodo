@@ -5,6 +5,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Input;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using System.Windows.Interop;
 
@@ -34,7 +35,10 @@ internal sealed record EdgeCapsuleHostOptions(
     FontFamily UiFontFamily,
     FontFamily SymbolFontFamily,
     XmlLanguage Language,
-    bool Topmost);
+    bool Topmost,
+    CapsuleIconKind IconKind = CapsuleIconKind.Note,
+    string EmptyVisualMode = EmptyCapsuleVisualModes.Off,
+    bool DistinguishEmptyEnabled = false);
 
 internal sealed record EdgeCapsuleHostCallbacks(
     Action PointerInvalidated,
@@ -42,7 +46,8 @@ internal sealed record EdgeCapsuleHostCallbacks(
     Func<DeviceScreenPoint, bool, bool> PointerMoved,
     Func<DeviceScreenPoint, bool> PointerReleased,
     Func<EdgeCapsuleCaptureLoss, EdgeCapsuleCaptureAction> CaptureLost,
-    Action CloseInvoked);
+    Action CloseInvoked,
+    Action<int>? WheelScrolled = null);
 
 /// <summary>
 /// Owns the docked HWND and every visual belonging to it. PaperWindow supplies content and event
@@ -52,14 +57,28 @@ internal sealed class EdgeCapsuleHost : IDisposable
 {
     private const int WmNcHitTest = 0x0084;
     private static readonly IntPtr HtTransparent = new(-1);
+    private static readonly DoubleCollection DashedStrokePattern = CreateFrozenDashPattern();
+    private static readonly DropShadowEffect NormalChromeShadow = CreateFrozenChromeShadow(blurRadius: 5, shadowDepth: 1, opacity: 0.11);
+    private static readonly DropShadowEffect EmptyChromeShadow = CreateFrozenChromeShadow(blurRadius: 4, shadowDepth: 0.5, opacity: 0.035);
     private readonly EdgeCapsuleHostOptions _options;
     private EdgeCapsuleHostCallbacks? _callbacks;
+    private Brush _paperBrush;
+    private Brush _paperBorderBrush;
+    private Brush _iconBrush;
     private Brush _hoverBrush;
     private Brush _textBrush;
     private Brush _weakTextBrush;
+    private CapsuleIconKind _iconKind;
+    private string _emptyVisualMode;
+    private bool _distinguishEmptyEnabled;
+    private bool _surfaceHoverOrActive;
+    private bool _pointerInsideContentOrClose;
     private double _maximumCloseWidth;
     private double _appliedCloseWidth;
     private EdgeCapsuleEdge? _appliedEdge;
+    private EdgeCapsuleEdge? _dashedGeometryEdge;
+    private double _dashedGeometryWidth = double.NaN;
+    private Action<ContextMenu>? _prepareContextMenu;
     private EdgeCapsulePresentationFrame _appliedFrame = EdgeCapsulePresentationFrame.Hidden;
     private EdgeCapsuleCaptureLossReason _contentCaptureLossReason;
     private int _nativeMetricsVersion;
@@ -69,14 +88,40 @@ internal sealed class EdgeCapsuleHost : IDisposable
     private Grid Root { get; }
     private Grid VisualSurface { get; }
     private Border Chrome { get; }
+    private Border TopRim { get; }
+    private Border SpineCrease { get; }
+    private Path DashedBorder { get; }
     private Border Outline { get; }
     private Grid Shell { get; }
     private Border ContentArea { get; }
     private Grid ContentGrid { get; }
-    private TextBlock Icon { get; }
+    private Viewbox Icon { get; }
+    private Border TagBadge { get; }
+    private TextBlock TagText { get; }
     private Border CloseArea { get; }
-    private TextBlock CloseGlyph { get; }
+    private Viewbox CloseGlyph { get; }
     private TextBlock Label { get; }
+    private string _currentTag = "";
+
+    private static DoubleCollection CreateFrozenDashPattern()
+    {
+        var dashes = new DoubleCollection { 3.4, 2.4 };
+        dashes.Freeze();
+        return dashes;
+    }
+
+    private static DropShadowEffect CreateFrozenChromeShadow(double blurRadius, double shadowDepth, double opacity)
+    {
+        var effect = new DropShadowEffect
+        {
+            BlurRadius = blurRadius,
+            ShadowDepth = shadowDepth,
+            Direction = 270,
+            Opacity = opacity
+        };
+        effect.Freeze();
+        return effect;
+    }
 
     private EdgeCapsuleHost(
         EdgeCapsuleHostOptions options,
@@ -84,28 +129,44 @@ internal sealed class EdgeCapsuleHost : IDisposable
         Grid root,
         Grid visualSurface,
         Border chrome,
+        Border topRim,
+        Border spineCrease,
+        Path dashedBorder,
         Border outline,
         Grid shell,
         Border contentArea,
         Grid contentGrid,
-        TextBlock icon,
+        Viewbox icon,
+        Border tagBadge,
+        TextBlock tagText,
         Border closeArea,
-        TextBlock closeGlyph,
+        Viewbox closeGlyph,
         TextBlock label)
     {
         _options = options;
+        _paperBrush = options.PaperBrush;
+        _paperBorderBrush = options.PaperBorderBrush;
+        _iconBrush = options.IconBrush;
         _hoverBrush = options.HoverBrush;
         _textBrush = options.StrongTextBrush;
         _weakTextBrush = options.TextBrush;
+        _iconKind = options.IconKind;
+        _emptyVisualMode = options.EmptyVisualMode;
+        _distinguishEmptyEnabled = options.DistinguishEmptyEnabled;
         Window = window;
         Root = root;
         VisualSurface = visualSurface;
         Chrome = chrome;
+        TopRim = topRim;
+        SpineCrease = spineCrease;
+        DashedBorder = dashedBorder;
         Outline = outline;
         Shell = shell;
         ContentArea = contentArea;
         ContentGrid = contentGrid;
         Icon = icon;
+        TagBadge = tagBadge;
+        TagText = tagText;
         CloseArea = closeArea;
         CloseGlyph = closeGlyph;
         Label = label;
@@ -319,6 +380,12 @@ internal sealed class EdgeCapsuleHost : IDisposable
         {
             window.Opacity = opacity;
         }
+        var surfaceHoverOrActive = frame.Surface is EdgeCapsuleSurfaceKind.DockedHovered or EdgeCapsuleSurfaceKind.DockedActive;
+        if (_surfaceHoverOrActive != surfaceHoverOrActive)
+        {
+            _surfaceHoverOrActive = surfaceHoverOrActive;
+            ApplyEmptyVisualPresentation();
+        }
         _appliedNativeMetricsVersion = nativeMetricsVersion;
         return true;
     }
@@ -464,6 +531,41 @@ internal sealed class EdgeCapsuleHost : IDisposable
             UseLayoutRounding = true
         };
         root.Children.Add(visualSurface);
+        var topRim = new Border
+        {
+            Height = 1,
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(2, 0, 2, 0),
+            Background = Theme.PaperRimBrush,
+            IsHitTestVisible = false
+        };
+        var spineCrease = new Border
+        {
+            Width = 1.5,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Background = Theme.CapsuleSpineBrush,
+            Opacity = 0.65,
+            IsHitTestVisible = false
+        };
+        var dashedBorder = new Path
+        {
+            Stroke = Theme.EmptyCapsuleDashedBorderBrush,
+            StrokeThickness = 1.15,
+            StrokeDashArray = DashedStrokePattern,
+            StrokeDashCap = PenLineCap.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed
+        };
+        var chromeDecor = new Grid
+        {
+            IsHitTestVisible = false,
+            Children = { topRim, spineCrease, dashedBorder }
+        };
         var chrome = new Border
         {
             Margin = new Thickness(options.WindowChromeMargin),
@@ -472,12 +574,8 @@ internal sealed class EdgeCapsuleHost : IDisposable
             Background = options.PaperBrush,
             BorderBrush = options.PaperBorderBrush,
             SnapsToDevicePixels = true,
-            Effect = new DropShadowEffect
-            {
-                BlurRadius = 4,
-                ShadowDepth = 0,
-                Opacity = 0.10
-            }
+            Child = chromeDecor,
+            Effect = NormalChromeShadow
         };
         Panel.SetZIndex(chrome, 0);
         visualSurface.Children.Add(chrome);
@@ -507,19 +605,40 @@ internal sealed class EdgeCapsuleHost : IDisposable
             Margin = new Thickness(options.LeftPadding, 0, 0, 0)
         };
         contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var icon = new TextBlock
+        var icon = PaperIcons.Create(
+            PaperIcons.ForCapsuleKind(options.IconKind, options.EmptyVisualMode != EmptyCapsuleVisualModes.Off),
+            Math.Max(11.5, options.IconFontSize),
+            options.IconBrush);
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(icon, 0);
+        contentGrid.Children.Add(icon);
+
+        var tagText = new TextBlock
         {
-            Text = options.IconText,
-            Foreground = options.IconBrush,
-            FontFamily = options.SymbolFontFamily,
-            FontSize = options.IconFontSize,
+            Foreground = options.StrongTextBrush,
+            FontFamily = options.UiFontFamily,
+            FontSize = Math.Max(9.5, Math.Round(options.LabelFontSize - 1.5, 1)),
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         };
-        Grid.SetColumn(icon, 0);
-        contentGrid.Children.Add(icon);
+        var tagBadge = new Border
+        {
+            Background = Theme.Tint((byte)(Theme.IsDark ? 52 : 32)),
+            BorderBrush = Theme.Tint((byte)(Theme.IsDark ? 128 : 92)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(4.5, 0.5, 4.5, 0.5),
+            Margin = new Thickness(options.IconGap, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            SnapsToDevicePixels = true,
+            Child = tagText
+        };
+        Grid.SetColumn(tagBadge, 1);
+        contentGrid.Children.Add(tagBadge);
 
         var label = new TextBlock
         {
@@ -532,21 +651,18 @@ internal sealed class EdgeCapsuleHost : IDisposable
             HorizontalAlignment = HorizontalAlignment.Stretch,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
-        Grid.SetColumn(label, 1);
+        Grid.SetColumn(label, 2);
         contentGrid.Children.Add(label);
         contentArea.Child = contentGrid;
         Grid.SetColumn(contentArea, 0);
         shell.Children.Add(contentArea);
 
-        var closeGlyph = new TextBlock
-        {
-            Text = "×",
-            Foreground = options.TextBrush,
-            FontFamily = options.SymbolFontFamily,
-            FontSize = AppTypography.Scale(18),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var closeGlyph = PaperIcons.Create(
+            PaperIconGlyph.CloseCross,
+            Math.Max(10.5, options.IconFontSize - 1.5),
+            options.TextBrush);
+        closeGlyph.HorizontalAlignment = HorizontalAlignment.Center;
+        closeGlyph.VerticalAlignment = VerticalAlignment.Center;
         var closeArea = new Border
         {
             Width = 0,
@@ -599,22 +715,30 @@ internal sealed class EdgeCapsuleHost : IDisposable
             Content = root
         };
         AppTypography.ApplyTextRendering(window);
+        AppTypography.ApplyTextRendering(tagText);
         AppTypography.ApplyTextRendering(label);
 
-        return new EdgeCapsuleHost(
+        var host = new EdgeCapsuleHost(
             options,
             window,
             root,
             visualSurface,
             chrome,
+            topRim,
+            spineCrease,
+            dashedBorder,
             outline,
             shell,
             contentArea,
             contentGrid,
             icon,
+            tagBadge,
+            tagText,
             closeArea,
             closeGlyph,
             label);
+        host.ApplyEmptyVisualPresentation();
+        return host;
     }
 
     public void AttachInput(EdgeCapsuleHostCallbacks callbacks)
@@ -657,6 +781,7 @@ internal sealed class EdgeCapsuleHost : IDisposable
             {
                 close.Background = _hoverBrush;
             }
+            SetPointerInsideContentOrClose(true);
         };
         content.MouseLeave += (_, _) =>
         {
@@ -665,9 +790,35 @@ internal sealed class EdgeCapsuleHost : IDisposable
             {
                 close.Background = Brushes.Transparent;
             }
+            SetPointerInsideContentOrClose(close.IsMouseOver);
+        };
+        content.ContextMenuOpening += (_, _) =>
+        {
+            if (content.ContextMenu != null)
+            {
+                _prepareContextMenu?.Invoke(content.ContextMenu);
+            }
+        };
+        close.ContextMenuOpening += (_, _) =>
+        {
+            if (close.ContextMenu != null)
+            {
+                _prepareContextMenu?.Invoke(close.ContextMenu);
+            }
         };
         shell.MouseEnter += (_, _) => callbacks.PointerInvalidated();
         shell.MouseLeave += (_, _) => callbacks.PointerInvalidated();
+        Window.PreviewMouseWheel += (_, e) =>
+        {
+            if (e.Delta == 0 || callbacks.WheelScrolled == null)
+            {
+                return;
+            }
+
+            var notches = -Math.Sign(e.Delta) * Math.Max(1, Math.Abs(e.Delta) / 120);
+            callbacks.WheelScrolled(notches);
+            e.Handled = true;
+        };
         content.PreviewMouseLeftButtonDown += (_, e) => BeginContentPointer(e);
         content.PreviewMouseMove += (_, e) =>
         {
@@ -691,6 +842,7 @@ internal sealed class EdgeCapsuleHost : IDisposable
 
         close.MouseEnter += (_, _) =>
         {
+            SetPointerInsideContentOrClose(true);
             if (_appliedFrame.CloseSegmentActsAsContent)
             {
                 content.Background = _hoverBrush;
@@ -699,10 +851,11 @@ internal sealed class EdgeCapsuleHost : IDisposable
             }
             content.Background = Brushes.Transparent;
             close.Background = _hoverBrush;
-            closeGlyph.Foreground = _textBrush;
+            PaperIcons.SetBrush(closeGlyph, _textBrush);
         };
         close.MouseLeave += (_, _) =>
         {
+            SetPointerInsideContentOrClose(content.IsMouseOver);
             if (_appliedFrame.CloseSegmentActsAsContent)
             {
                 content.Background = Brushes.Transparent;
@@ -710,7 +863,7 @@ internal sealed class EdgeCapsuleHost : IDisposable
                 return;
             }
             close.Background = Brushes.Transparent;
-            closeGlyph.Foreground = _weakTextBrush;
+            PaperIcons.SetBrush(closeGlyph, _weakTextBrush);
             close.Opacity = Math.Clamp(_appliedCloseWidth / Math.Max(1, _maximumCloseWidth), 0, 1);
         };
         close.MouseLeftButtonDown += (_, e) =>
@@ -735,15 +888,27 @@ internal sealed class EdgeCapsuleHost : IDisposable
         };
     }
 
-    public void SetContextMenu(ContextMenu contextMenu)
+    public void SetContextMenu(ContextMenu contextMenu, Action<ContextMenu>? prepareOnOpen = null)
     {
         if (!_disposed)
         {
+            _prepareContextMenu = prepareOnOpen;
             ContentArea.ContextMenu = contextMenu;
             CloseArea.ContextMenu = _appliedFrame.CloseSegmentActsAsContent
                 ? contextMenu
                 : null;
         }
+    }
+
+    private void SetPointerInsideContentOrClose(bool inside)
+    {
+        if (_pointerInsideContentOrClose == inside)
+        {
+            return;
+        }
+
+        _pointerInsideContentOrClose = inside;
+        ApplyEmptyVisualPresentation();
     }
 
     public bool IsTopmost => !_disposed && Window.Topmost;
@@ -777,13 +942,29 @@ internal sealed class EdgeCapsuleHost : IDisposable
         }
     }
 
-    public void SetLabel(string label, string toolTip)
+    public void SetLabel(string label, string toolTip, string tag = "")
     {
         if (!_disposed)
         {
             Label.Text = label;
             Label.ToolTip = toolTip;
+            _currentTag = PaperTitles.CleanTag(tag);
+            TagText.Text = _currentTag;
+            TagBadge.ToolTip = toolTip;
+            ApplyTagPresentation();
         }
+    }
+
+    private void ApplyTagPresentation()
+    {
+        var hasTag = !string.IsNullOrEmpty(_currentTag);
+        TagBadge.Visibility = hasTag ? Visibility.Visible : Visibility.Collapsed;
+        var leftEdge = _appliedEdge == EdgeCapsuleEdge.Left;
+        TagBadge.Margin = !hasTag
+            ? new Thickness(0)
+            : leftEdge
+                ? new Thickness(0, 0, _options.IconGap, 0)
+                : new Thickness(_options.IconGap, 0, 0, 0);
     }
 
     public void ApplyToolTipSetting(bool enabled)
@@ -810,13 +991,19 @@ internal sealed class EdgeCapsuleHost : IDisposable
         Window.FontFamily = uiFontFamily;
         Window.Language = language;
         AppTypography.ApplyTextRendering(Window);
+        AppTypography.ApplyTextRendering(TagText);
         AppTypography.ApplyTextRendering(Label);
-        Icon.FontFamily = symbolFontFamily;
-        Icon.FontSize = iconFontSize;
+        var iconSize = Math.Max(11.5, iconFontSize);
+        Icon.Width = iconSize;
+        Icon.Height = iconSize;
+        TagText.FontFamily = uiFontFamily;
+        TagText.FontSize = Math.Max(9.5, Math.Round(labelFontSize - 1.5, 1));
         Label.FontFamily = uiFontFamily;
         Label.FontSize = labelFontSize;
         Label.FontWeight = labelFontWeight;
-        CloseGlyph.FontSize = closeGlyphFontSize;
+        var closeSize = Math.Max(10.5, iconFontSize - 1.5);
+        CloseGlyph.Width = closeSize;
+        CloseGlyph.Height = closeSize;
     }
 
     public void SetTopmost(bool topmost, IntPtr insertAfter)
@@ -898,23 +1085,238 @@ internal sealed class EdgeCapsuleHost : IDisposable
         Brush strongTextBrush,
         Brush weakTextBrush,
         string iconText,
-        double iconFontSize)
+        double iconFontSize,
+        CapsuleIconKind iconKind = CapsuleIconKind.Note,
+        string? emptyVisualMode = null,
+        bool? distinguishEmptyEnabled = null)
     {
         if (_disposed)
         {
             return;
         }
+        _paperBrush = paperBrush;
+        _paperBorderBrush = paperBorderBrush;
+        _iconBrush = iconBrush;
         _hoverBrush = hoverBrush;
         _textBrush = strongTextBrush;
         _weakTextBrush = weakTextBrush;
-        Chrome.Background = paperBrush;
-        Chrome.BorderBrush = paperBorderBrush;
+        _iconKind = iconKind;
+        if (emptyVisualMode != null)
+        {
+            _emptyVisualMode = emptyVisualMode;
+        }
+        if (distinguishEmptyEnabled.HasValue)
+        {
+            _distinguishEmptyEnabled = distinguishEmptyEnabled.Value;
+        }
+        TopRim.Background = Theme.PaperRimBrush;
         Outline.BorderBrush = outlineBrush;
-        Label.Foreground = weakTextBrush;
-        Icon.Text = iconText;
-        Icon.FontSize = iconFontSize;
-        Icon.Foreground = iconBrush;
-        CloseGlyph.Foreground = weakTextBrush;
+        TagBadge.Background = Theme.Tint((byte)(Theme.IsDark ? 52 : 32));
+        TagBadge.BorderBrush = Theme.Tint((byte)(Theme.IsDark ? 128 : 92));
+        TagText.Foreground = strongTextBrush;
+        _ = iconText;
+        var iconSize = Math.Max(11.5, iconFontSize);
+        Icon.Width = iconSize;
+        Icon.Height = iconSize;
+        PaperIcons.SetBrush(CloseGlyph, weakTextBrush);
+        ApplyEmptyVisualPresentation();
+    }
+
+    public void UpdateEmptyVisualState(
+        CapsuleIconKind iconKind,
+        string emptyVisualMode,
+        bool distinguishEmptyEnabled)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _iconKind = iconKind;
+        _emptyVisualMode = emptyVisualMode;
+        _distinguishEmptyEnabled = distinguishEmptyEnabled;
+        ApplyEmptyVisualPresentation();
+    }
+
+    private void ApplyEmptyVisualPresentation()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var edge = _appliedEdge ?? EdgeCapsuleEdge.Right;
+        var solidBorderThickness = edge == EdgeCapsuleEdge.Left
+            ? new Thickness(0, 1, 1, 1)
+            : new Thickness(1, 1, 0, 1);
+        var emphasized = _surfaceHoverOrActive || _pointerInsideContentOrClose;
+        var isEmptyVisual = _emptyVisualMode != EmptyCapsuleVisualModes.Off;
+
+        PaperIcons.SetGlyph(Icon, PaperIcons.ForCapsuleKind(_iconKind, isEmptyVisual));
+
+        if (_emptyVisualMode == EmptyCapsuleVisualModes.Mist)
+        {
+            DashedBorder.Visibility = Visibility.Collapsed;
+            Chrome.BorderThickness = solidBorderThickness;
+            SpineCrease.Background = Theme.CapsuleSpineBrush;
+            if (emphasized)
+            {
+                Chrome.Background = _paperBrush;
+                Chrome.BorderBrush = _paperBorderBrush;
+                Chrome.Effect = NormalChromeShadow;
+                TopRim.Opacity = 1.0;
+                SpineCrease.Opacity = 0.45;
+                Label.Foreground = _weakTextBrush;
+                PaperIcons.SetBrush(Icon, _iconBrush);
+                TagBadge.Opacity = 1.0;
+            }
+            else
+            {
+                Chrome.Background = Theme.EmptyCapsuleMistPaperBrush;
+                Chrome.BorderBrush = Theme.EmptyCapsuleMistBorderBrush;
+                Chrome.Effect = EmptyChromeShadow;
+                TopRim.Opacity = 0.28;
+                SpineCrease.Opacity = 0.14;
+                Label.Foreground = Theme.EmptyCapsuleMistTextBrush;
+                PaperIcons.SetBrush(Icon, Theme.EmptyCapsuleMistIconBrush);
+                TagBadge.Opacity = 0.68;
+            }
+            return;
+        }
+
+        if (_emptyVisualMode == EmptyCapsuleVisualModes.Dashed)
+        {
+            Chrome.BorderThickness = new Thickness(0);
+            Chrome.BorderBrush = Brushes.Transparent;
+            DashedBorder.Stroke = Theme.EmptyCapsuleDashedBorderBrush;
+            DashedBorder.Visibility = Visibility.Visible;
+            Chrome.Effect = EmptyChromeShadow;
+            TopRim.Opacity = 0.22;
+            SpineCrease.Background = Theme.CapsuleSpineBrush;
+            SpineCrease.Opacity = 0.0;
+            if (emphasized)
+            {
+                Chrome.Background = _paperBrush;
+                Label.Foreground = _weakTextBrush;
+                PaperIcons.SetBrush(Icon, _iconBrush);
+                TagBadge.Opacity = 1.0;
+            }
+            else
+            {
+                Chrome.Background = Theme.EmptyCapsuleDashedPaperBrush;
+                Label.Foreground = Theme.EmptyCapsuleDashedTextBrush;
+                PaperIcons.SetBrush(Icon, Theme.EmptyCapsuleDashedIconBrush);
+                TagBadge.Opacity = 0.78;
+            }
+            UpdateDashedBorderGeometry(edge);
+            return;
+        }
+
+        DashedBorder.Visibility = Visibility.Collapsed;
+        Chrome.BorderThickness = solidBorderThickness;
+        Chrome.Background = _paperBrush;
+        Chrome.BorderBrush = _paperBorderBrush;
+        Chrome.Effect = NormalChromeShadow;
+        TopRim.Opacity = 1.0;
+        TagBadge.Opacity = 1.0;
+        if (_distinguishEmptyEnabled)
+        {
+            Label.Foreground = Theme.CapsuleFilledTextBrush;
+            PaperIcons.SetBrush(Icon, Theme.CapsuleFilledIconBrush);
+            SpineCrease.Background = Theme.CapsuleFilledSpineBrush;
+            SpineCrease.Opacity = 0.88;
+        }
+        else
+        {
+            Label.Foreground = _weakTextBrush;
+            PaperIcons.SetBrush(Icon, _iconBrush);
+            SpineCrease.Background = Theme.CapsuleSpineBrush;
+            SpineCrease.Opacity = 0.65;
+        }
+    }
+
+    private void UpdateDashedBorderGeometry(EdgeCapsuleEdge edge)
+    {
+        if (DashedBorder.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var surfaceWidth = VisualSurface.Width;
+        if (!double.IsFinite(surfaceWidth) || surfaceWidth <= _options.WindowChromeMargin + 2)
+        {
+            return;
+        }
+
+        var chromeWidth = Math.Round(surfaceWidth - _options.WindowChromeMargin, 2);
+        var chromeHeight = _options.BodyHeight;
+        if (chromeWidth <= 4 || chromeHeight <= 4)
+        {
+            return;
+        }
+
+        if (_dashedGeometryEdge == edge && Math.Abs(_dashedGeometryWidth - chromeWidth) < 0.05)
+        {
+            return;
+        }
+
+        var inset = 0.6;
+        var radius = Math.Min(_options.ChromeCornerRadius, Math.Min(chromeWidth, chromeHeight) / 2.0);
+        var arcRadius = Math.Max(0.5, radius - inset);
+        var geometry = new StreamGeometry();
+        using (var ctx = geometry.Open())
+        {
+            if (edge == EdgeCapsuleEdge.Left)
+            {
+                ctx.BeginFigure(new Point(0, inset), isFilled: false, isClosed: false);
+                ctx.LineTo(new Point(chromeWidth - radius, inset), isStroked: true, isSmoothJoin: true);
+                ctx.ArcTo(
+                    new Point(chromeWidth - inset, radius),
+                    new Size(arcRadius, arcRadius),
+                    0,
+                    isLargeArc: false,
+                    SweepDirection.Clockwise,
+                    isStroked: true,
+                    isSmoothJoin: true);
+                ctx.LineTo(new Point(chromeWidth - inset, chromeHeight - radius), isStroked: true, isSmoothJoin: true);
+                ctx.ArcTo(
+                    new Point(chromeWidth - radius, chromeHeight - inset),
+                    new Size(arcRadius, arcRadius),
+                    0,
+                    isLargeArc: false,
+                    SweepDirection.Clockwise,
+                    isStroked: true,
+                    isSmoothJoin: true);
+                ctx.LineTo(new Point(0, chromeHeight - inset), isStroked: true, isSmoothJoin: false);
+            }
+            else
+            {
+                ctx.BeginFigure(new Point(chromeWidth, inset), isFilled: false, isClosed: false);
+                ctx.LineTo(new Point(radius, inset), isStroked: true, isSmoothJoin: true);
+                ctx.ArcTo(
+                    new Point(inset, radius),
+                    new Size(arcRadius, arcRadius),
+                    0,
+                    isLargeArc: false,
+                    SweepDirection.Counterclockwise,
+                    isStroked: true,
+                    isSmoothJoin: true);
+                ctx.LineTo(new Point(inset, chromeHeight - radius), isStroked: true, isSmoothJoin: true);
+                ctx.ArcTo(
+                    new Point(radius, chromeHeight - inset),
+                    new Size(arcRadius, arcRadius),
+                    0,
+                    isLargeArc: false,
+                    SweepDirection.Counterclockwise,
+                    isStroked: true,
+                    isSmoothJoin: true);
+                ctx.LineTo(new Point(chromeWidth, chromeHeight - inset), isStroked: true, isSmoothJoin: false);
+            }
+        }
+        geometry.Freeze();
+        DashedBorder.Data = geometry;
+        _dashedGeometryEdge = edge;
+        _dashedGeometryWidth = chromeWidth;
     }
 
     private void ApplyFixedLayout(EdgeCapsuleEdge edge)
@@ -948,6 +1350,12 @@ internal sealed class EdgeCapsuleHost : IDisposable
         Chrome.BorderThickness = leftEdge
             ? new Thickness(0, 1, 1, 1)
             : new Thickness(1, 1, 0, 1);
+        SpineCrease.HorizontalAlignment = leftEdge
+            ? HorizontalAlignment.Left
+            : HorizontalAlignment.Right;
+        TopRim.Margin = leftEdge
+            ? new Thickness(0, 0, 6, 0)
+            : new Thickness(6, 0, 0, 0);
 
         Shell.Margin = leftEdge
             ? new Thickness(0, options.WindowChromeMargin, options.WindowChromeMargin, options.WindowChromeMargin)
@@ -971,6 +1379,7 @@ internal sealed class EdgeCapsuleHost : IDisposable
 
         ApplySegmentCorners(edge, options.InnerCornerRadius);
         _appliedEdge = edge;
+        ApplyEmptyVisualPresentation();
     }
 
     private void ApplyVisualSurface(EdgeCapsulePresentationFrame frame)
@@ -981,6 +1390,7 @@ internal sealed class EdgeCapsuleHost : IDisposable
             : HorizontalAlignment.Right;
         surface.Width = frame.Bounds.Width / Math.Max(1, frame.DpiScaleX);
         surface.Height = frame.Bounds.Height / Math.Max(1, frame.DpiScaleY);
+        UpdateDashedBorderGeometry(frame.Edge);
     }
 
     private void ApplyCloseSegmentMode(EdgeCapsulePresentationFrame frame)
@@ -1041,23 +1451,25 @@ internal sealed class EdgeCapsuleHost : IDisposable
         ContentGrid.Margin = leftEdge
             ? new Thickness(0, 0, options.LeftPadding, 0)
             : new Thickness(options.LeftPadding, 0, 0, 0);
-        if (ContentGrid.ColumnDefinitions.Count >= 2)
+        if (ContentGrid.ColumnDefinitions.Count >= 3)
         {
             ContentGrid.ColumnDefinitions[0].Width = leftEdge
                 ? new GridLength(1, GridUnitType.Star)
                 : GridLength.Auto;
-            ContentGrid.ColumnDefinitions[1].Width = leftEdge
+            ContentGrid.ColumnDefinitions[1].Width = GridLength.Auto;
+            ContentGrid.ColumnDefinitions[2].Width = leftEdge
                 ? GridLength.Auto
                 : new GridLength(1, GridUnitType.Star);
         }
-        Grid.SetColumn(Icon, leftEdge ? 1 : 0);
+        Grid.SetColumn(Icon, leftEdge ? 2 : 0);
         Icon.HorizontalAlignment = leftEdge ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-        Icon.TextAlignment = leftEdge ? TextAlignment.Right : TextAlignment.Left;
-        Grid.SetColumn(Label, leftEdge ? 0 : 1);
+        Grid.SetColumn(TagBadge, 1);
+        Grid.SetColumn(Label, leftEdge ? 0 : 2);
         Label.Margin = leftEdge
             ? new Thickness(0, 0, options.IconGap, 0)
             : new Thickness(options.IconGap, 0, 0, 0);
         Label.TextAlignment = leftEdge ? TextAlignment.Right : TextAlignment.Left;
+        ApplyTagPresentation();
     }
 
     private void ApplySegmentCorners(EdgeCapsuleEdge edge, double radius)

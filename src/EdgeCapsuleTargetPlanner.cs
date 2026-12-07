@@ -34,7 +34,9 @@ internal static class EdgeCapsuleTargetPlanner
             EdgeCapsuleGestureState.FloatingTransfer or
             EdgeCapsuleGestureState.FloatingReordering or
             EdgeCapsuleGestureState.DockingHandoff;
-        var expanded = !retracted && model.State.Visual is
+        var dockedReorderActive = model.DockedDragTopDipOverride.HasValue;
+        var clippedByScroll = !retracted && !ownsFloatingHost && !dockedReorderActive && layout.ClippedByScroll;
+        var expanded = !retracted && !clippedByScroll && model.State.Visual is
             EdgeCapsuleVisualState.Hovered or
             EdgeCapsuleVisualState.Active;
         var top = model.DockedDragTopDipOverride ??
@@ -57,8 +59,8 @@ internal static class EdgeCapsuleTargetPlanner
             hostBodyWidth,
             layout.MaximumCloseWidthDip,
             layout.HeightDip));
-        var surface = SurfaceFor(model, retracted, retracting, dockedSuppressed);
-        var hitTest = !retracted && !ownsFloatingHost;
+        var surface = SurfaceFor(model, retracted || clippedByScroll, retracting, dockedSuppressed);
+        var hitTest = !retracted && !clippedByScroll && !ownsFloatingHost;
         var interactiveBounds = hitTest ? geometry.InteractiveBounds : default;
         var docked = new EdgeCapsuleTargetPresentation(
             true,
@@ -72,9 +74,9 @@ internal static class EdgeCapsuleTargetPlanner
             geometry.DpiScaleX,
             geometry.DpiScaleY,
             layout.MaximumCloseWidthDip,
-            retracted ? 0 : 1,
+            retracted || clippedByScroll ? 0 : 1,
             dockedSuppressed ? 0 : 1,
-            !retracted && !dockedSuppressed && model.State.Visual == EdgeCapsuleVisualState.Active,
+            !retracted && !clippedByScroll && !dockedSuppressed && model.State.Visual == EdgeCapsuleVisualState.Active,
             hitTest,
             layout.CloseSegmentActsAsContent);
 

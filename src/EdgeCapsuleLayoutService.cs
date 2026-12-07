@@ -9,7 +9,8 @@ internal readonly record struct EdgeCapsuleLayoutFacts(
     double MaximumCloseWidthDip,
     double HostWidthDip,
     double HeightDip,
-    bool CloseSegmentActsAsContent);
+    bool CloseSegmentActsAsContent,
+    double QueueScrollOffsetDip = 0);
 
 /// <summary>
 /// Converts measured/environment facts into the planner snapshot. PaperWindow supplies target
@@ -21,12 +22,16 @@ internal static class EdgeCapsuleLayoutService
     {
         var placement = facts.Placement.Normalize();
         var localWorkArea = facts.Monitor.LocalWorkAreaDip;
+        var clippedByScroll = false;
         var normalTop = placement.IsPlaced
-            ? EdgeCapsuleLayout.TopForIndex(
+            ? EdgeCapsuleLayout.ScrolledTopForIndex(
                 placement.VisualIndex,
+                placement.VisualOffset,
                 facts.QueueStartTopMarginDip,
                 localWorkArea,
-                placement.SlotCount)
+                placement.SlotCount,
+                facts.QueueScrollOffsetDip,
+                out clippedByScroll)
             : 0;
         var masterTop = placement.IsPlaced
             ? EdgeCapsuleLayout.TopForIndex(
@@ -44,17 +49,23 @@ internal static class EdgeCapsuleLayoutService
             facts.MaximumCloseWidthDip,
             facts.HostWidthDip,
             facts.HeightDip,
-            facts.CloseSegmentActsAsContent);
+            facts.CloseSegmentActsAsContent,
+            clippedByScroll);
     }
 
     public static double TopForVisualIndex(
         MonitorGeometry monitor,
         int visualIndex,
         int slotCount,
-        double queueStartTopMarginDip) =>
-        EdgeCapsuleLayout.TopForIndex(
+        double queueStartTopMarginDip,
+        int visualOffset = 0,
+        double queueScrollOffsetDip = 0) =>
+        EdgeCapsuleLayout.ScrolledTopForIndex(
             visualIndex,
+            visualOffset,
             queueStartTopMarginDip,
             monitor.LocalWorkAreaDip,
-            slotCount);
+            slotCount,
+            queueScrollOffsetDip,
+            out _);
 }

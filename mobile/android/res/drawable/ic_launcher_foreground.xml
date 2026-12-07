@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Warm Paper Sheet -->
+    <path
+        android:fillColor="#FFFBF2"
+        android:strokeColor="#C6A984"
+        android:strokeWidth="2.2"
+        android:pathData="M34,24 L62,24 L76,38 L76,82 C76,84.8 73.8,87 71,87 L34,87 C31.2,87 29,84.8 29,82 L29,29 C29,26.2 31.2,24 34,24 Z" />
+    <!-- Folded Corner -->
+    <path
+        android:fillColor="#EFE4D0"
+        android:strokeColor="#C6A984"
+        android:strokeWidth="2.0"
+        android:strokeLineJoin="round"
+        android:pathData="M62,24 L62,38 L76,38 Z" />
+    <!-- Left Walnut Bookmark Spine -->
+    <path
+        android:fillColor="#9A6330"
+        android:pathData="M29,34 L34,34 L34,76 L29,76 Z" />
+    <!-- Ink Lines -->
+    <path
+        android:strokeColor="#9A6330"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M42,48 L64,48" />
+    <path
+        android:strokeColor="#B49B80"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M42,58 L64,58" />
+    <path
+        android:strokeColor="#B49B80"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M42,68 L56,68" />
+</vector>

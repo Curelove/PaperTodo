@@ -40,12 +40,72 @@ public sealed partial class PaperWindow
     private ContextMenu? _notePreviewContextMenu;
     private bool _noteContentDirty;
     private bool _liveIsScriptCapsule;
+    private bool _suppressRemoteSyncTextChanged;
+
+    internal void ApplyRemoteSyncUpdate()
+    {
+        if (IsClosed || _windowLifecycle != PaperWindowLifecycleState.Alive)
+        {
+            return;
+        }
+
+        if (_paper.Type == PaperTypes.Note)
+        {
+            var nextText = _paper.Content ?? "";
+            if (_noteBox != null && !string.Equals(_noteBox.Text, nextText, StringComparison.Ordinal))
+            {
+                _suppressRemoteSyncTextChanged = true;
+                try
+                {
+                    var prevCaret = _noteBox.CaretIndex;
+                    _noteBox.Text = nextText;
+                    _noteBox.CaretIndex = Math.Clamp(prevCaret, 0, _noteBox.DocumentTextLength);
+                    _noteContentDirty = false;
+                    _liveIsScriptCapsule = IsScriptCapsuleDocument(_noteBox);
+                }
+                finally
+                {
+                    _suppressRemoteSyncTextChanged = false;
+                }
+            }
+        }
+        else if (_paper.Type == PaperTypes.Todo && _todoPanel != null)
+        {
+            RebuildTodoRows();
+        }
+
+        RefreshPaperTitle();
+        RefreshCapsuleEmptyStateIfChanged();
+    }
+
+    internal void ShowWithoutActivationIfPossible()
+    {
+        if (IsClosed || _windowLifecycle != PaperWindowLifecycleState.Alive)
+        {
+            return;
+        }
+
+        var prevShowActivated = ShowActivated;
+        ShowActivated = false;
+        try
+        {
+            if (!IsVisible)
+            {
+                Show();
+            }
+        }
+        finally
+        {
+            ShowActivated = prevShowActivated;
+        }
+    }
 
     private int BeginNotePresenterSession()
     {
         CancelNotePresenterDeferredWork();
         _cancelNotePresenterInteractions = null;
         _showNotePreview = null;
+        _showNoteEditor = null;
         _notePreviewContextMenu = null;
         return ++_notePresenterGeneration;
     }
@@ -87,6 +147,16 @@ public sealed partial class PaperWindow
             var mode = _controller.State.MarkdownRenderMode;
             TraceNoteRender($"UpdateMarkdownRenderMode rebuild mode={mode}");
             RebuildNoteBodyForMarkdownMode();
+        }
+    }
+
+    public void UpdateNoteLinkClickSetting()
+    {
+        if (_paper.Type == PaperTypes.Note &&
+            _noteBox != null &&
+            !_controller.State.EnableNoteLinkClick)
+        {
+            _noteBox.SetInteractionCursor(_noteBox.IsPreviewMode ? Cursors.Arrow : Cursors.IBeam);
         }
     }
 
@@ -134,6 +204,8 @@ public sealed partial class PaperWindow
 
         TraceNoteRender($"RebuildNoteBody start textLength={text.Length} caret={caret} v={verticalOffset:F1} h={horizontalOffset:F1}");
 
+        var bodyHost = (Panel?)_noteBodySlot ?? _shell;
+        var zoomHost = _textZoomIndicator?.Parent as UIElement;
         var oldBodies = new List<UIElement>();
         if (_noteBodyElement != null)
         {
@@ -141,10 +213,11 @@ public sealed partial class PaperWindow
         }
         else
         {
-            var zoomHost = _textZoomIndicator?.Parent as UIElement;
-            foreach (UIElement child in _shell.Children)
+            foreach (UIElement child in bodyHost.Children)
             {
-                if (Grid.GetRow(child) == 1 && !ReferenceEquals(child, zoomHost))
+                if ((ReferenceEquals(bodyHost, _noteBodySlot) || Grid.GetRow(child) == 1) &&
+                    !ReferenceEquals(child, zoomHost) &&
+                    !ReferenceEquals(child, _noteSearchHost))
                 {
                     oldBodies.Add(child);
                 }
@@ -154,10 +227,13 @@ public sealed partial class PaperWindow
         var body = BuildNoteBody();
         body.Opacity = 0;
         body.IsHitTestVisible = false;
-        Grid.SetRow(body, 1);
+        if (ReferenceEquals(bodyHost, _shell))
+        {
+            Grid.SetRow(body, 1);
+        }
         Panel.SetZIndex(body, 1);
         _noteBodyElement = body;
-        _shell.Children.Add(body);
+        bodyHost.Children.Add(body);
 
         var rebuiltBox = _noteBox;
         if (rebuiltBox == null)
@@ -168,8 +244,9 @@ public sealed partial class PaperWindow
 
         var presenterGeneration = _notePresenterGeneration;
         var showPreview = _showNotePreview;
-        rebuiltBox.CaretIndex = Math.Clamp(caret, 0, rebuiltBox.Text.Length);
+        rebuiltBox.CaretIndex = Math.Clamp(caret, 0, rebuiltBox.DocumentTextLength);
         showPreview?.Invoke();
+        ReattachNoteSearchToCurrentBox();
         body.UpdateLayout();
 
         void RemoveSupersededBodies()
@@ -178,7 +255,7 @@ public sealed partial class PaperWindow
             {
                 if (!ReferenceEquals(oldBody, _noteBodyElement))
                 {
-                    _shell.Children.Remove(oldBody);
+                    bodyHost.Children.Remove(oldBody);
                 }
             }
         }
@@ -197,6 +274,7 @@ public sealed partial class PaperWindow
             rebuiltBox.ScrollToHorizontalOffset(horizontalOffset);
             rebuiltBox.ScrollToVerticalOffset(verticalOffset);
             showPreview?.Invoke();
+            ReattachNoteSearchToCurrentBox();
             if (ReferenceEquals(_settlePendingNoteBodyRebuild, settleRebuild))
             {
                 _settlePendingNoteBodyRebuild = null;
@@ -237,6 +315,10 @@ public sealed partial class PaperWindow
 
         Keyboard.ClearFocus();
         _showNotePreview?.Invoke();
+        if (!HasActiveTextInputFocus())
+        {
+            _controller.ExitFullscreenTypingSession(this);
+        }
     }
 
 
@@ -247,7 +329,7 @@ public sealed partial class PaperWindow
 
         _noteBox = new MarkdownTextBox
         {
-            MaxLength = 100000,
+            MaxLength = MarkdownTextBox.DefaultNoteMaxLength,
             Text = _paper.Content ?? "",
             AcceptsReturn = true,
             AcceptsTab = true,
@@ -274,6 +356,7 @@ public sealed partial class PaperWindow
         box.ConfigureNoteImages(_paper.Id, _controller.ImageStore);
         _noteContentDirty = box.Document.TextLength != (_paper.Content?.Length ?? 0);
         _liveIsScriptCapsule = IsScriptCapsuleDocument(box);
+        _liveIsEmpty = _controller.IsPaperEmpty(_paper);
         box.ImageImportFailed += ShowNoteImageImportFailure;
         box.PasteRejected += ShowNotePasteRejected;
         // New MarkdownTextBox defaults to rendering images; re-apply hide/collapse/minimize policy.
@@ -309,46 +392,67 @@ public sealed partial class PaperWindow
             pendingImageId = null;
         };
 
+        var editorMenuPopulated = false;
         var editorMenu = CreateContextMenu();
-        editorMenu.Items.Add(MenuHeader(Strings.Get("MenuFormat")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuBold"), (_, _) => box.WrapSelection("**", "**")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuItalic"), (_, _) => box.WrapSelection("*", "*")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuStrikethrough"), (_, _) => box.WrapSelection("~~", "~~")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuHeading"), (_, _) => box.InsertLinePrefix("# ")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuQuote"), (_, _) => box.InsertLinePrefix("> ")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuList"), (_, _) => box.InsertLinePrefix("- ")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuCodeBlock"), (_, _) => box.WrapSelection("```\n", "\n```")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuInsertLink"), (_, _) => box.InsertMarkdownLink()));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuInsertImage"), (_, _) =>
+        void PopulateEditorMenuIfNeeded()
         {
-            isOpeningImagePicker = true;
-            try
+            if (editorMenuPopulated)
             {
-                ShowEditor(focus: false);
-                var imagePaths = SelectImagesFromFilePicker();
-                if (imagePaths.Length == 0 || !IsCurrentPresenter())
+                return;
+            }
+            editorMenuPopulated = true;
+            editorMenu.Items.Add(MenuHeader(Strings.Get("MenuFormat")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuBold"), (_, _) => box.WrapSelection("**", "**")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuItalic"), (_, _) => box.WrapSelection("*", "*")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuStrikethrough"), (_, _) => box.WrapSelection("~~", "~~")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuHeading"), (_, _) => box.InsertLinePrefix("# ")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuQuote"), (_, _) => box.InsertLinePrefix("> ")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuList"), (_, _) => box.InsertLinePrefix("- ")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuCodeBlock"), (_, _) => box.WrapSelection("```\n", "\n```")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuInsertLink"), (_, _) => box.InsertMarkdownLink()));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuInsertImage"), (_, _) =>
+            {
+                isOpeningImagePicker = true;
+                try
                 {
-                    return;
+                    ShowEditor(focus: false);
+                    var imagePaths = SelectImagesFromFilePicker();
+                    if (imagePaths.Length == 0 || !IsCurrentPresenter())
+                    {
+                        return;
+                    }
+
+                    // The modal picker can run deactivation/focus callbacks before returning.
+                    // Reassert edit mode only after confirming this presenter is still current.
+                    ShowEditor(focus: false);
+                    InsertImageFiles(box, imagePaths);
                 }
+                finally
+                {
+                    isOpeningImagePicker = false;
+                    ShowEditor();
+                }
+            }));
+            editorMenu.Items.Add(MenuSeparator());
+            editorMenu.Items.Add(MenuHeader(Strings.Get("MenuText")));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuFindInNote"), (_, _) => OpenNoteSearch()));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuCopy"), (_, _) => box.Copy()));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuPaste"), (_, _) => box.Paste()));
+            editorMenu.Items.Add(MenuItem(Strings.Get("MenuSelectAll"), (_, _) => box.SelectAll()));
+        }
 
-                // The modal picker can run deactivation/focus callbacks before returning.
-                // Reassert edit mode only after confirming this presenter is still current.
-                ShowEditor(focus: false);
-                InsertImageFiles(box, imagePaths);
-            }
-            finally
+        _notePreviewContextMenu = CreateLazyPaperContextMenu(forDeepCapsuleSlot: false);
+        box.ContextMenuOpening += (_, _) =>
+        {
+            if (ReferenceEquals(box.ContextMenu, _notePreviewContextMenu) && _notePreviewContextMenu != null)
             {
-                isOpeningImagePicker = false;
-                ShowEditor();
+                EnsurePaperContextMenuPopulated(_notePreviewContextMenu, forDeepCapsuleSlot: false);
             }
-        }));
-        editorMenu.Items.Add(MenuSeparator());
-        editorMenu.Items.Add(MenuHeader(Strings.Get("MenuText")));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuCopy"), (_, _) => box.Copy()));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuPaste"), (_, _) => box.Paste()));
-        editorMenu.Items.Add(MenuItem(Strings.Get("MenuSelectAll"), (_, _) => box.SelectAll()));
-
-        _notePreviewContextMenu = BuildPaperContextMenu();
+            else if (ReferenceEquals(box.ContextMenu, editorMenu))
+            {
+                PopulateEditorMenuIfNeeded();
+            }
+        };
         void ShowPreview()
         {
             if (!IsCurrentPresenter())
@@ -360,8 +464,12 @@ public sealed partial class PaperWindow
             box.ClearImageSelection();
             box.SelectionLength = 0;
             box.SetPreviewMode(true);
-            box.ContextMenu = _notePreviewContextMenu ??= BuildPaperContextMenu();
+            box.ContextMenu = _notePreviewContextMenu ??= CreateLazyPaperContextMenu(forDeepCapsuleSlot: false);
             isPreviewing = true;
+            if (!HasActiveTextInputFocus())
+            {
+                _controller.ExitFullscreenTypingSession(this);
+            }
             // Focus can be cleared by the caller before preview mode is entered. Defer the
             // decision until WPF has finished the current focus transition, then park focus
             // on the active window only when no child control has claimed it. This keeps the
@@ -391,6 +499,7 @@ public sealed partial class PaperWindow
         }
 
         _showNotePreview = ShowPreview;
+        _showNoteEditor = () => ShowEditor(focus: false);
 
         void ShowEditor(bool focus = true)
         {
@@ -404,9 +513,14 @@ public sealed partial class PaperWindow
             box.ContextMenu = editorMenu;
             isPreviewing = false;
 
-            if (focus && !box.IsKeyboardFocusWithin)
+            if (focus && IsVisible)
             {
-                box.Focus();
+                _controller.EnterFullscreenTypingSession(this);
+                if (!IsActive)
+                {
+                    Activate();
+                }
+                box.FocusEditor();
             }
             TraceNoteRender($"ShowEditor after focus={focus} isPreviewing={isPreviewing} boxPreview={box.IsPreviewMode} focused={box.IsKeyboardFocusWithin}");
         }
@@ -459,11 +573,6 @@ public sealed partial class PaperWindow
             isEnteringEditorFromPreview = true;
             ShowEditor(focus: false);
 
-            if (!box.IsKeyboardFocusWithin)
-            {
-                box.Focus();
-            }
-
             if (hasImageSelection)
             {
                 MarkImageInteraction();
@@ -479,8 +588,23 @@ public sealed partial class PaperWindow
             else if (hasPreviewPosition)
             {
                 box.ClearImageSelection();
-                box.CaretIndex = Math.Clamp(caretIndex, 0, box.Text.Length);
+                box.CaretIndex = Math.Clamp(caretIndex, 0, box.DocumentTextLength);
                 box.SelectionLength = 0;
+                _controller.EnterFullscreenTypingSession(this);
+                if (IsVisible && !IsActive)
+                {
+                    Activate();
+                }
+                box.FocusEditor();
+            }
+            else
+            {
+                _controller.EnterFullscreenTypingSession(this);
+                if (IsVisible && !IsActive)
+                {
+                    Activate();
+                }
+                box.FocusEditor();
             }
             TraceNoteRender($"ShowEditorAtPreviewPoint after hasPosition={hasPreviewPosition} caret={box.CaretIndex}");
             var deferredWorkGeneration = _noteDeferredWorkGeneration;
@@ -520,10 +644,6 @@ public sealed partial class PaperWindow
                 ShowEditor(focus: false);
             }
 
-            if (!box.IsKeyboardFocusWithin)
-            {
-                box.Focus();
-            }
             box.SelectImageReference(referenceOffset, imageId);
 
             var finishingInteractionGeneration = imageInteractionGeneration;
@@ -543,10 +663,6 @@ public sealed partial class PaperWindow
                     if (isPreviewing)
                     {
                         ShowEditor(focus: false);
-                    }
-                    if (!box.IsKeyboardFocusWithin)
-                    {
-                        box.Focus();
                     }
 
                     box.SelectImageReference(referenceOffset, imageId);
@@ -584,10 +700,6 @@ public sealed partial class PaperWindow
             MarkImageInteraction();
             pendingImageReferenceOffset = referenceOffset;
             pendingImageId = imageId;
-            if (!box.IsKeyboardFocusWithin)
-            {
-                box.Focus();
-            }
             box.SelectImageReference(referenceOffset, imageId);
             return true;
         }
@@ -610,10 +722,6 @@ public sealed partial class PaperWindow
                 return false;
             }
 
-            if (!box.IsKeyboardFocusWithin)
-            {
-                box.Focus();
-            }
             box.ClearImageSelection();
             box.PlaceCaretAfterImage(caretIndex);
 
@@ -700,6 +808,11 @@ public sealed partial class PaperWindow
 
         box.TextChanged += (_, _) =>
         {
+            if (_suppressRemoteSyncTextChanged)
+            {
+                return;
+            }
+
             _noteContentDirty = true;
             var wasScriptCapsule = _liveIsScriptCapsule;
             var isScriptCapsule = IsScriptCapsuleDocument(box);
@@ -710,6 +823,11 @@ public sealed partial class PaperWindow
                 RefreshPaperContextMenus();
                 _controller.RefreshTodoRowsForLinkedNote(_paper.Id);
             }
+            else
+            {
+                RefreshCapsuleEmptyStateIfChanged();
+            }
+            NotifyNoteTextChangedForSearch();
             _controller.MarkDirty();
         };
 
@@ -799,7 +917,7 @@ public sealed partial class PaperWindow
                     if (IsActive)
                     {
                         TraceNoteRender("ImageContextMenuClosed: refocus editor");
-                        box.Focus();
+                        box.FocusEditor();
                     }
                     else
                     {
@@ -835,16 +953,21 @@ public sealed partial class PaperWindow
                 }
 
                 box.ClearImageSelection();
-                if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control &&
-                    box.TryGetOpenableLinkFromTextViewPoint(textViewPoint, out var editUrl))
+                if (_controller.State.EnableNoteLinkClick &&
+                    (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control &&
+                    box.TryGetOpenableLinkFromTextViewPointFast(textViewPoint, out var editUrl))
                 {
                     OpenMarkdownLink(editUrl);
                     e.Handled = true;
+                    return;
                 }
+
+                box.EnsureImeReady();
                 return;
             }
 
-            if (box.TryGetOpenableLinkFromTextViewPoint(textViewPoint, out var url))
+            if (_controller.State.EnableNoteLinkClick &&
+                box.TryGetOpenableLinkFromTextViewPointFast(textViewPoint, out var url))
             {
                 OpenMarkdownLink(url);
                 e.Handled = true;
@@ -874,6 +997,12 @@ public sealed partial class PaperWindow
 
         box.MouseMove += (sender, e) =>
         {
+            if (!_controller.State.EnableNoteLinkClick)
+            {
+                box.SetInteractionCursor(isPreviewing ? Cursors.Arrow : Cursors.IBeam);
+                return;
+            }
+
             if (!isPreviewing &&
                 (Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control)
             {
@@ -908,9 +1037,15 @@ public sealed partial class PaperWindow
             }
         };
 
-        if (box.IsFocused || string.IsNullOrEmpty(box.Text))
+        if (box.IsFocused)
         {
-            ShowEditor();
+            ShowEditor(focus: true);
+        }
+        else if (box.DocumentTextLength == 0)
+        {
+            // Keep empty notes ready in editor layout without stealing focus or triggering
+            // fullscreen typing guards during background prewarm or non-activated expansion.
+            ShowEditor(focus: IsVisible && IsActive);
         }
         else
         {
@@ -959,10 +1094,17 @@ public sealed partial class PaperWindow
 
     private void ShowNotePasteRejected()
     {
+        var maxNoteLength = _noteBox?.MaxLength is > 0
+            ? _noteBox.MaxLength
+            : MarkdownTextBox.DefaultNoteMaxLength;
         PaperNoticeDialog.Show(
             this,
             Strings.Get("NotePasteRejectedTitle"),
-            Strings.Get("NotePasteRejectedMessage"));
+            Strings.Format(
+                "NotePasteRejectedMessage",
+                MarkdownTextBox.MaxSafePasteLength,
+                MarkdownTextBox.MaxSafePasteLineLength,
+                maxNoteLength));
     }
 
 
@@ -1061,7 +1203,10 @@ public sealed partial class PaperWindow
     {
         if (_openMarkdownButton != null)
         {
-            _openMarkdownButton.Content = ExternalOpenButtonLabel();
+            if (_openMarkdownButton.Content is not Viewbox)
+            {
+                _openMarkdownButton.Content = PaperIcons.Create(PaperIconGlyph.ExternalOpen, AppTypography.Scale(13));
+            }
             _openMarkdownButton.ToolTip = OpenMarkdownEditorToolTip();
             _openMarkdownButton.Visibility = _controller.State.ShowTopBarExternalOpenButton ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -1118,6 +1263,9 @@ public sealed partial class PaperWindow
     private readonly record struct ScriptCapsuleSpec(string Engine, string Script, bool UsePersistentProcess);
     private readonly record struct ScriptCapsuleMarkerSpec(string Engine, bool UsePersistentProcess);
 
+    private CapsuleIconKind CurrentCapsuleIconKind() =>
+        PaperIcons.ResolveCapsuleKind(_paper, IsScriptCapsule());
+
     private string CapsuleIconText()
     {
         if (IsScriptCapsule())
@@ -1157,7 +1305,9 @@ public sealed partial class PaperWindow
             return false;
         }
 
-        return string.IsNullOrWhiteSpace(_noteBox?.PersistentText ?? _paper.Content);
+        return _noteBox != null
+            ? _noteBox.IsDocumentBlank()
+            : string.IsNullOrWhiteSpace(_paper.Content);
     }
 
     internal static bool IsScriptCapsuleContent(string? text)
@@ -1266,7 +1416,13 @@ public sealed partial class PaperWindow
         }
 
         var firstLine = box.Document.GetLineByNumber(1);
-        return TryParseScriptCapsuleMarker(box.Document.GetText(firstLine), out _);
+        var inspectLength = Math.Min(firstLine.Length, 64);
+        if (inspectLength <= 0)
+        {
+            return false;
+        }
+
+        return TryParseScriptCapsuleMarker(box.Document.GetText(firstLine.Offset, inspectLength), out _);
     }
 
     private static bool TryParseScriptCapsuleMarker(string firstLine, out ScriptCapsuleMarkerSpec spec)
